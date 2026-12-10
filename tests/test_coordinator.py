@@ -5,6 +5,14 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
+from custom_components.reolink_ha_sekurity.const import (
+    ACTION_DISARM_ALARM,
+    ACTION_LIGHTS_ON,
+    ACTION_SNOOZE_15M,
+    EVENT_UPDATED,
+    FULL_ALARM_ENTITY,
+    NIGHT_ALARM_ENTITY,
+)
 from custom_components.reolink_ha_sekurity.coordinator import ReolinkHaSekurityCoordinator
 from custom_components.reolink_ha_sekurity.storage import MediaPathUnavailable
 
@@ -56,3 +64,40 @@ async def test_coordinator_nas_unavailable(mock_hass, mock_config_entry):
         await coord._on_sensor_change(event_mock)
         assert mock_send_err.called
         assert "front_door" not in coord.active_events
+
+
+@pytest.mark.asyncio
+async def test_coordinator_notification_actions_and_snooze(mock_hass, mock_config_entry):
+    coord = ReolinkHaSekurityCoordinator(mock_hass, mock_config_entry)
+    coord._light_controller = MagicMock()
+    coord._light_controller.activate = AsyncMock()
+
+    # Disarm alarm
+    ev_disarm = MagicMock()
+    ev_disarm.data = {"action": ACTION_DISARM_ALARM}
+    await coord._on_notification_action(ev_disarm)
+    disarmed = [c[0][2]["entity_id"] for c in mock_hass.services.async_call.call_args_list]
+    assert FULL_ALARM_ENTITY in disarmed
+    assert NIGHT_ALARM_ENTITY in disarmed
+
+    # Lights on
+    ev_lights = MagicMock()
+    ev_lights.data = {"action": ACTION_LIGHTS_ON}
+    await coord._on_notification_action(ev_lights)
+    assert coord._light_controller.activate.called
+
+    # Snooze 15m
+    assert coord.is_snoozed() is False
+    ev_snooze = MagicMock()
+    ev_snooze.data = {"action": ACTION_SNOOZE_15M}
+    await coord._on_notification_action(ev_snooze)
+    assert coord.is_snoozed() is True
+
+
+def test_coordinator_fire_event_updated(mock_hass, mock_config_entry):
+    coord = ReolinkHaSekurityCoordinator(mock_hass, mock_config_entry)
+    coord.fire_event_updated("evt1", "started", "front_door")
+    mock_hass.bus.async_fire.assert_called_with(
+        EVENT_UPDATED,
+        {"event_id": "evt1", "action": "started", "camera": "front_door"},
+    )

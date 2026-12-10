@@ -14,8 +14,11 @@ def setup_ha_mocks():
     modules = [
         "homeassistant",
         "homeassistant.components",
+        "homeassistant.components.binary_sensor",
+        "homeassistant.components.camera",
         "homeassistant.components.http",
         "homeassistant.components.http.auth",
+        "homeassistant.components.sensor",
         "homeassistant.components.switch",
         "homeassistant.config_entries",
         "homeassistant.const",
@@ -53,6 +56,12 @@ def setup_ha_mocks():
     ha_const.STATE_ON = "on"
     ha_const.STATE_OFF = "off"
     ha_const.CONF_URL = "url"
+
+    class UnitOfInformation:
+        GIGABYTES = "GB"
+        MEGABYTES = "MB"
+
+    ha_const.UnitOfInformation = UnitOfInformation
 
     # Config Entries
     ha_config = sys.modules["homeassistant.config_entries"]
@@ -102,6 +111,35 @@ def setup_ha_mocks():
     ha_switch = sys.modules["homeassistant.components.switch"]
     class SwitchEntity: pass
     ha_switch.SwitchEntity = SwitchEntity
+
+    # Sensor
+    ha_sensor = sys.modules["homeassistant.components.sensor"]
+    class SensorEntity: pass
+    class SensorDeviceClass:
+        DATA_SIZE = "data_size"
+    class SensorStateClass:
+        MEASUREMENT = "measurement"
+    ha_sensor.SensorEntity = SensorEntity
+    ha_sensor.SensorDeviceClass = SensorDeviceClass
+    ha_sensor.SensorStateClass = SensorStateClass
+
+    # Binary Sensor
+    ha_bsensor = sys.modules["homeassistant.components.binary_sensor"]
+    class BinarySensorEntity: pass
+    class BinarySensorDeviceClass:
+        CONNECTIVITY = "connectivity"
+        MOTION = "motion"
+        RUNNING = "running"
+    ha_bsensor.BinarySensorEntity = BinarySensorEntity
+    ha_bsensor.BinarySensorDeviceClass = BinarySensorDeviceClass
+
+    # Camera
+    ha_camera = sys.modules["homeassistant.components.camera"]
+    ha_camera.async_get_image = MagicMock()
+
+    # Entity Platform
+    ha_ep = sys.modules["homeassistant.helpers.entity_platform"]
+    ha_ep.AddEntitiesCallback = MagicMock()
 
     # Restore state
     ha_restore = sys.modules["homeassistant.helpers.restore_state"]

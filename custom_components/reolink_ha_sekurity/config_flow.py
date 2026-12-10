@@ -557,6 +557,9 @@ class ReolinkHaSekurityOptionsFlow(config_entries.OptionsFlow):
                     CONF_CLIP_DURATION: user_input.get(
                         CONF_CLIP_DURATION, DEFAULT_CLIP_DURATION
                     ),
+                    CONF_MAX_DURATION: user_input.get(
+                        CONF_MAX_DURATION, DEFAULT_MAX_DURATION
+                    ),
                     CONF_LOOKBACK: user_input.get(CONF_LOOKBACK, DEFAULT_LOOKBACK),
                     CONF_POST_ROLL: user_input.get(CONF_POST_ROLL, DEFAULT_POST_ROLL),
                 }

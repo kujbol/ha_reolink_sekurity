@@ -6,11 +6,12 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from homeassistant.core import HomeAssistant
 
 if TYPE_CHECKING:
+    from .db import EventDatabase
     from .stream_keeper import StreamKeeper
 
 from .sd_recovery import download_segment_from_sd
@@ -22,6 +23,7 @@ from .const import (
     DEFAULT_POST_ROLL,
     DEFAULT_SEGMENT_OVERLAP,
     EVENT_TYPE_PRIORITY,
+    THUMBNAIL_FILE,
 )
 from .metadata import (
     add_segment_to_metadata,
@@ -58,6 +60,9 @@ class EventRecorder:
         post_roll: int = DEFAULT_POST_ROLL,
         merge_window: int = DEFAULT_MERGE_WINDOW,
         stream_keeper: StreamKeeper | None = None,
+        event_db: EventDatabase | None = None,
+        on_event_update: Callable[[str, str, str], None] | None = None,
+        on_snapshot_ready: Callable[[dict], None] | None = None,
     ):
         self.hass = hass
         self.camera_entity = camera_entity
@@ -69,6 +74,9 @@ class EventRecorder:
         self.post_roll = post_roll
         self.merge_window = merge_window
         self._stream_keeper = stream_keeper
+        self._event_db = event_db
+        self._on_event_update = on_event_update
+        self._on_snapshot_ready = on_snapshot_ready
         self.started_at = datetime.now(timezone.utc)
 
         # Event state
@@ -154,6 +162,8 @@ class EventRecorder:
             self.event_data["event_type"] = new_type
             self.event_data["trigger_entity"] = trigger_entity
             self.event_data["type_upgraded_at"] = upgrade_time.isoformat()
+            if self._event_db is not None:
+                self.hass.async_create_task(self._sync_db_and_notify("upgraded"))
 
     @staticmethod
     def _detect_event_type(hass: HomeAssistant, entity_id: str) -> str:
@@ -253,6 +263,7 @@ class EventRecorder:
                     await self.hass.async_add_executor_job(write_image)
 
                     self.event_data["snapshot"] = snapshot_filename
+                    await self._generate_thumbnail(snapshot_path)
                     _LOGGER.debug("Snapshot saved on attempt %d: %s", attempt, snapshot_path)
                     return snapshot_filename
             except Exception:
@@ -302,6 +313,7 @@ class EventRecorder:
 
             if proc.returncode == 0 and snapshot_path.exists() and snapshot_path.stat().st_size > 0:
                 self.event_data["snapshot"] = snapshot_filename
+                await self._generate_thumbnail(snapshot_path)
                 _LOGGER.info(
                     "Thumbnail extracted from segment for %s", self.event_id
                 )
@@ -323,6 +335,63 @@ class EventRecorder:
         except Exception:
             _LOGGER.exception("Thumbnail extraction error for %s", self.event_id)
             return None
+
+    async def _generate_thumbnail(self, snapshot_path: Path) -> str | None:
+        """Create a small ~320px wide thumbnail JPEG from snapshot.jpg for fast list loading."""
+        if self.event_dir is None or not snapshot_path.exists():
+            return None
+
+        thumb_path = self.event_dir / THUMBNAIL_FILE
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-y",
+                "-i", str(snapshot_path),
+                "-vf", "scale=320:-2",
+                "-q:v", "5",
+                str(thumb_path),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=10)
+            if proc.returncode == 0 and thumb_path.exists() and thumb_path.stat().st_size > 0:
+                self.event_data["thumbnail"] = THUMBNAIL_FILE
+                return THUMBNAIL_FILE
+        except FileNotFoundError:
+            _LOGGER.debug("ffmpeg not available — skipping thumbnail downscale")
+        except asyncio.TimeoutError:
+            _LOGGER.warning("ffmpeg thumbnail downscale timed out for %s", self.event_id)
+        except Exception:
+            _LOGGER.debug("Thumbnail downscale error for %s", self.event_id, exc_info=True)
+        return None
+
+    async def _sync_db_and_notify(self, action: str) -> None:
+        """Persist event metadata to local SQLite and notify listeners."""
+        if self._event_db is not None:
+            try:
+                await self.hass.async_add_executor_job(
+                    self._event_db.upsert_event, dict(self.event_data)
+                )
+            except Exception:
+                _LOGGER.exception("[SEKURITY] Failed to upsert event %s into SQLite", self.event_id)
+        if self._on_event_update is not None:
+            try:
+                self._on_event_update(self.event_id, action, self.camera_name)
+            except Exception:
+                _LOGGER.debug("[SEKURITY] Error in on_event_update callback", exc_info=True)
+
+    async def _persist_state(self, action: str) -> None:
+        """Write metadata JSON, NAS index, and local SQLite index."""
+        await self.hass.async_add_executor_job(
+            save_event_metadata,
+            self.media_path, self.camera_name,
+            self.event_id, self.event_data,
+        )
+        await self.hass.async_add_executor_job(
+            append_to_events_index,
+            self.media_path, self.camera_name, self.event_data,
+        )
+        await self._sync_db_and_notify(action)
 
     async def _record_segment(self, is_retry: bool = False) -> str | None:
         """Record a single segment. Returns the segment filename or None on failure."""
@@ -449,23 +518,14 @@ class EventRecorder:
                 lambda: segment_path.stat().st_size if segment_path.exists() else 0
             )
 
-            # Update metadata
+            # Update metadata, NAS index & SQLite
             add_segment_to_metadata(
                 self.event_data,
                 segment_filename,
                 self._segment_index,
                 self.clip_duration,
             )
-            await self.hass.async_add_executor_job(
-                save_event_metadata,
-                self.media_path, self.camera_name,
-                self.event_id, self.event_data,
-            )
-            # Update the events index so the card can see new segments
-            await self.hass.async_add_executor_job(
-                append_to_events_index,
-                self.media_path, self.camera_name, self.event_data,
-            )
+            await self._persist_state("segment_saved")
 
             _LOGGER.info(
                 "[SEKURITY] Segment %d SAVED for %s: %s "
@@ -506,7 +566,7 @@ class EventRecorder:
                 self.media_path, self.camera_name, self.event_id,
             )
 
-            # Save initial metadata
+            # Save initial metadata and SQLite row
             await self.hass.async_add_executor_job(
                 save_event_metadata,
                 self.media_path, self.camera_name,
@@ -514,13 +574,20 @@ class EventRecorder:
             )
 
             # Take snapshot for thumbnail
-            await self.take_snapshot()
+            snap = await self.take_snapshot()
 
             # Initial index entry (in_progress)
             await self.hass.async_add_executor_job(
                 append_to_events_index,
                 self.media_path, self.camera_name, self.event_data,
             )
+            await self._sync_db_and_notify("started")
+
+            if snap and self.event_data.get("notification_sent") and self._on_snapshot_ready is not None:
+                try:
+                    self._on_snapshot_ready(dict(self.event_data))
+                except Exception:
+                    _LOGGER.debug("[SEKURITY] Error in on_snapshot_ready callback", exc_info=True)
 
             # Segment loop
             consecutive_failures = 0
@@ -599,17 +666,13 @@ class EventRecorder:
                             segment_path
                         )
                         if thumbnail:
-                            # Update metadata & index with new snapshot
-                            await self.hass.async_add_executor_job(
-                                save_event_metadata,
-                                self.media_path, self.camera_name,
-                                self.event_id, self.event_data,
-                            )
-                            await self.hass.async_add_executor_job(
-                                append_to_events_index,
-                                self.media_path, self.camera_name,
-                                self.event_data,
-                            )
+                            # Update metadata, index & SQLite with new snapshot
+                            await self._persist_state("snapshot_ready")
+                            if self.event_data.get("notification_sent") and self._on_snapshot_ready is not None:
+                                try:
+                                    self._on_snapshot_ready(dict(self.event_data))
+                                except Exception:
+                                    _LOGGER.debug("[SEKURITY] Error in on_snapshot_ready callback", exc_info=True)
 
             # Finalize event
             if self.event_data["status"] != "error":
@@ -628,34 +691,34 @@ class EventRecorder:
                     complete_event_metadata(self.event_data)
                     if self.event_dir:
                         # Attempt MicroSD card recovery for any missing/0-byte segment files
-                        for seg in self.event_data.get("segments", []):
+                        def _find_missing_segments() -> list[dict]:
+                            missing = []
+                            for seg in self.event_data.get("segments", []):
+                                seg_path = self.event_dir / seg["file"]
+                                if not (seg_path.exists() and seg_path.stat().st_size > 1024):
+                                    missing.append(seg)
+                            return missing
+
+                        missing_segs = await self.hass.async_add_executor_job(_find_missing_segments)
+                        for seg in missing_segs:
                             seg_path = self.event_dir / seg["file"]
-                            if not (seg_path.exists() and seg_path.stat().st_size > 1024):
-                                idx = seg.get("index", 1) - 1
-                                dur = seg.get("duration", 30)
-                                seg_start = self.started_at + timedelta(seconds=idx * dur)
-                                seg_end = seg_start + timedelta(seconds=dur)
-                                await download_segment_from_sd(
-                                    self.hass,
-                                    self.camera_entity,
-                                    seg_path,
-                                    seg_start,
-                                    seg_end,
-                                )
+                            idx = seg.get("index", 1) - 1
+                            dur = seg.get("duration", 30)
+                            seg_start = self.started_at + timedelta(seconds=idx * dur)
+                            seg_end = seg_start + timedelta(seconds=dur)
+                            await download_segment_from_sd(
+                                self.hass,
+                                self.camera_entity,
+                                seg_path,
+                                seg_start,
+                                seg_end,
+                            )
 
                         await self.hass.async_add_executor_job(
                             merge_event_segments, self.event_dir, self.event_data
                         )
 
-            await self.hass.async_add_executor_job(
-                save_event_metadata,
-                self.media_path, self.camera_name,
-                self.event_id, self.event_data,
-            )
-            await self.hass.async_add_executor_job(
-                append_to_events_index,
-                self.media_path, self.camera_name, self.event_data,
-            )
+            await self._persist_state("completed")
 
             _LOGGER.info(
                 "[SEKURITY] Event %s FINISHED: %d segments, "
@@ -675,11 +738,7 @@ class EventRecorder:
             )
             if self.event_data["status"] == "in_progress":
                 complete_event_metadata(self.event_data)
-                await self.hass.async_add_executor_job(
-                    save_event_metadata,
-                    self.media_path, self.camera_name,
-                    self.event_id, self.event_data,
-                )
+                await self._persist_state("cancelled")
             raise
 
         except Exception:
@@ -690,11 +749,7 @@ class EventRecorder:
                 self._segment_index, self.camera_entity,
             )
             fail_event_metadata(self.event_data, "Unexpected error")
-            await self.hass.async_add_executor_job(
-                save_event_metadata,
-                self.media_path, self.camera_name,
-                self.event_id, self.event_data,
-            )
+            await self._persist_state("error")
 
     def stop(self) -> None:
         """Force stop the recording (used during teardown)."""

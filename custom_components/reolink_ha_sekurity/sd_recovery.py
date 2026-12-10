@@ -52,6 +52,35 @@ def get_reolink_host_api(hass: HomeAssistant, camera_entity_id: str) -> Any | No
     return None
 
 
+def _to_naive_local(dt: datetime) -> datetime:
+    """Convert an aware (or naive) datetime to naive local time."""
+    if dt.tzinfo is not None:
+        return dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def _select_best_vod(vods: list[Any], target_start: datetime, target_end: datetime) -> Any:
+    """Pick the VOD clip whose time window best overlaps [target_start, target_end]."""
+    if len(vods) == 1:
+        return vods[0]
+
+    best_vod = vods[0]
+    best_overlap = -1.0
+
+    for vod in vods:
+        vod_start = getattr(vod, "start_time", None) or getattr(vod, "start", None)
+        vod_end = getattr(vod, "end_time", None) or getattr(vod, "end", None)
+        if isinstance(vod_start, datetime) and isinstance(vod_end, datetime):
+            vs = _to_naive_local(vod_start)
+            ve = _to_naive_local(vod_end)
+            overlap = (min(ve, target_end) - max(vs, target_start)).total_seconds()
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_vod = vod
+
+    return best_vod
+
+
 async def download_segment_from_sd(
     hass: HomeAssistant,
     camera_entity_id: str,
@@ -73,8 +102,10 @@ async def download_segment_from_sd(
 
     try:
         # Convert times to naive local time as expected by reolink_aio
-        search_start = start_time - timedelta(seconds=15)
-        search_end = end_time + timedelta(seconds=15)
+        local_start = _to_naive_local(start_time)
+        local_end = _to_naive_local(end_time)
+        search_start = local_start - timedelta(seconds=15)
+        search_end = local_end + timedelta(seconds=15)
 
         _LOGGER.info(
             "[SEKURITY] Searching camera SD card for %s between %s and %s",
@@ -94,8 +125,8 @@ async def download_segment_from_sd(
             )
             return False
 
-        # Pick best matching VOD file
-        target_vod = vods[0]
+        # Pick best matching VOD file by time overlap
+        target_vod = _select_best_vod(list(vods), local_start, local_end)
         file_name = getattr(target_vod, "file", None) or getattr(target_vod, "name", None) or str(target_vod)
 
         _LOGGER.info(

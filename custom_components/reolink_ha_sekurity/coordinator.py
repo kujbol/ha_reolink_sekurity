@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import timedelta
+import shutil
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
@@ -14,8 +17,17 @@ from homeassistant.helpers.event import (
 )
 
 from .alarm import should_activate_lights, should_notify
-from .api import ConfigAPIView, EventDetailAPIView, EventsAPIView, MediaFileView
+from .api import (
+    ConfigAPIView,
+    EventDetailAPIView,
+    EventPinAPIView,
+    EventsAPIView,
+    MediaFileView,
+)
 from .const import (
+    ACTION_DISARM_ALARM,
+    ACTION_LIGHTS_ON,
+    ACTION_SNOOZE_15M,
     CONF_ALARM_SENSORS,
     CONF_CAMERA_ENTITY,
     CONF_CAMERAS,
@@ -34,6 +46,7 @@ from .const import (
     CONF_RECORD_SENSORS,
     CONF_SENSOR_DEBOUNCE,
     CONF_TRIGGER_SENSORS,
+    DB_FILENAME,
     DEFAULT_CLIP_DURATION,
     DEFAULT_LIGHT_TIMEOUT,
     DEFAULT_LOOKBACK,
@@ -43,11 +56,22 @@ from .const import (
     DEFAULT_NIGHT_START,
     DEFAULT_POST_ROLL,
     DEFAULT_SENSOR_DEBOUNCE,
+    DEFAULT_SNOOZE_MINUTES,
+    EVENT_UPDATED,
+    FULL_ALARM_ENTITY,
+    NIGHT_ALARM_ENTITY,
 )
+from .db import EventDatabase
 from .lights import LightController
 from .notifications import send_error_notification, send_event_notification
 from .recorder import EventRecorder
-from .storage import MediaPathUnavailable, ensure_camera_dirs, verify_media_path
+from .storage import (
+    MediaPathUnavailable,
+    ensure_camera_dirs,
+    get_media_base_path,
+    is_nas_mounted,
+    verify_media_path,
+)
 from .stream_keeper import StreamKeeper
 
 _LOGGER = logging.getLogger(__name__)
@@ -68,9 +92,106 @@ class ReolinkHaSekurityCoordinator:
         self._nas_error_notified: bool = False  # Prevents notification spam when NAS is down
         self._cancel_health_check: callback | None = None  # Periodic stuck-recorder check
         self._debounce_handles: dict[str, asyncio.TimerHandle] = {}  # sensor_entity → timer
+        self._listeners: list[callback] = []
+        self._snooze_until: datetime | None = None
+        self.nas_mounted: bool = False
+        self.storage_stats: dict[str, Any] = {}
+
+        config_dir = Path(getattr(getattr(hass, "config", None), "config_dir", "/config") or "/config")
+        self.event_db = EventDatabase(config_dir / ".storage" / DB_FILENAME)
 
         # Grace period beyond max_duration before force-killing a recorder
         self.STUCK_RECORDER_GRACE = 60  # seconds
+
+    @callback
+    def async_add_listener(self, update_callback: callback) -> callback:
+        """Register an entity listener to be notified on state/event updates."""
+        self._listeners.append(update_callback)
+
+        @callback
+        def _remove() -> None:
+            if update_callback in self._listeners:
+                self._listeners.remove(update_callback)
+
+        return _remove
+
+    @callback
+    def _notify_listeners(self) -> None:
+        """Notify all registered entity listeners."""
+        for listener in list(self._listeners):
+            try:
+                listener()
+            except Exception:
+                _LOGGER.debug("[SEKURITY] Error calling entity listener", exc_info=True)
+
+    @callback
+    def fire_event_updated(self, event_id: str, action: str, camera: str = "") -> None:
+        """Fire HA bus event for real-time Lovelace updates and notify entities."""
+        self.hass.bus.async_fire(
+            EVENT_UPDATED,
+            {"event_id": event_id, "action": action, "camera": camera},
+        )
+        self._notify_listeners()
+
+    def is_snoozed(self) -> bool:
+        """Return True if notifications are currently snoozed."""
+        if self._snooze_until is None:
+            return False
+        if datetime.now(timezone.utc) < self._snooze_until:
+            return True
+        self._snooze_until = None
+        return False
+
+    def _on_snapshot_ready(self, event_data: dict) -> None:
+        """Update the existing push notification once snapshot/thumbnail is captured."""
+        if not self.notify_targets or self.is_snoozed():
+            return
+        self.hass.async_create_task(
+            send_event_notification(
+                self.hass,
+                event_data,
+                self.notify_targets,
+                self.dashboard_path,
+                is_update=True,
+            )
+        )
+
+    def _init_and_migrate_db(self) -> None:
+        """Initialize SQLite DB and import existing NAS events.json entries."""
+        self.event_db.init_db()
+        self.event_db.migrate_from_nas_indexes(self.media_path, list(self.cameras.keys()))
+
+    def _refresh_storage_stats(self) -> None:
+        """Check NAS mount state and disk usage (runs in executor)."""
+        try:
+            mount_name = self.media_path.split("/")[0]
+            mount_point = Path("/media") / mount_name
+            mounted = is_nas_mounted(mount_point)
+            self.nas_mounted = mounted
+
+            target_path = get_media_base_path(self.media_path)
+            if target_path.exists():
+                usage = shutil.disk_usage(target_path)
+                total_gb = round(usage.total / (1024 ** 3), 2)
+                used_gb = round(usage.used / (1024 ** 3), 2)
+                free_gb = round(usage.free / (1024 ** 3), 2)
+                used_pct = round((usage.used / usage.total) * 100, 1) if usage.total > 0 else 0.0
+                self.storage_stats = {
+                    "total_gb": total_gb,
+                    "used_gb": used_gb,
+                    "free_gb": free_gb,
+                    "used_percent": used_pct,
+                }
+        except Exception as exc:
+            _LOGGER.debug("[SEKURITY] Could not refresh storage stats: %s", exc)
+        try:
+            camera_names = list(self.cameras.keys())
+            if self.event_db.has_pending_migrations(camera_names):
+                self.event_db.migrate_from_nas_indexes(self.media_path, camera_names)
+            db_count = self.event_db.get_total_count()
+            self.storage_stats["db_events_count"] = db_count
+        except Exception:
+            pass
 
     @property
     def media_path(self) -> str:
@@ -106,13 +227,17 @@ class ReolinkHaSekurityCoordinator:
         _LOGGER.warning("[SEKURITY] Setting up Reolink HA Sekurity")
         _LOGGER.warning("[SEKURITY] Config cameras: %s", list(self.cameras.keys()))
 
-        # 1. Forward to switch platform
-        self.hass.async_create_task(
-            self.hass.config_entries.async_forward_entry_setups(self.entry, ["switch"])
+        # 1. Initialize local SQLite index and import existing NAS indexes
+        await self.hass.async_add_executor_job(self._init_and_migrate_db)
+
+        # 2. Forward to switch, sensor, and binary_sensor platforms
+        await self.hass.config_entries.async_forward_entry_setups(
+            self.entry, ["switch", "sensor", "binary_sensor"]
         )
 
-        # 2. Create media directories
+        # 3. Create media directories and check initial storage stats
         await self.hass.async_add_executor_job(self._create_media_dirs)
+        await self.hass.async_add_executor_job(self._refresh_storage_stats)
 
         # 3. Set up light controller
         light_entities = self.config.get(CONF_LIGHT_ENTITIES, [])
@@ -145,9 +270,16 @@ class ReolinkHaSekurityCoordinator:
         else:
             _LOGGER.warning("[SEKURITY] WARNING: No sensors to monitor!")
 
+        # Listen for actionable push notification responses
+        unsub_actions = self.hass.bus.async_listen(
+            "mobile_app_notification_action", self._on_notification_action
+        )
+        self._unsub_listeners.append(unsub_actions)
+
         # 5. Register API views
         self.hass.http.register_view(EventsAPIView(self))
         self.hass.http.register_view(EventDetailAPIView(self))
+        self.hass.http.register_view(EventPinAPIView(self))
         self.hass.http.register_view(MediaFileView(self))
         self.hass.http.register_view(ConfigAPIView(self))
 
@@ -186,6 +318,32 @@ class ReolinkHaSekurityCoordinator:
                 self.hass.bus.async_listen_once(
                     EVENT_HOMEASSISTANT_STARTED, _start_streams
                 )
+
+    async def _on_notification_action(self, event: Event) -> None:
+        """Handle actionable push notification button presses from Companion App."""
+        action = event.data.get("action")
+        if not action:
+            return
+
+        if action == ACTION_DISARM_ALARM:
+            _LOGGER.info("[SEKURITY] Notification action: disarming alarms")
+            for entity_id in (FULL_ALARM_ENTITY, NIGHT_ALARM_ENTITY):
+                await self.hass.services.async_call(
+                    "switch", "turn_off", {"entity_id": entity_id}, blocking=False
+                )
+        elif action == ACTION_LIGHTS_ON:
+            _LOGGER.info("[SEKURITY] Notification action: turning on lights")
+            if self._light_controller:
+                await self._light_controller.activate()
+        elif action == ACTION_SNOOZE_15M:
+            self._snooze_until = datetime.now(timezone.utc) + timedelta(
+                minutes=DEFAULT_SNOOZE_MINUTES
+            )
+            _LOGGER.info(
+                "[SEKURITY] Notification action: snoozed notifications for %d min (until %s)",
+                DEFAULT_SNOOZE_MINUTES,
+                self._snooze_until.isoformat(),
+            )
 
     def _create_media_dirs(self) -> None:
         """Create camera directories on the NAS."""
@@ -342,15 +500,16 @@ class ReolinkHaSekurityCoordinator:
                 if is_alarm_sensor and not recorder.event_data.get("notification_sent"):
                     if should_notify(self.hass, True, self.night_start, self.night_end):
                         recorder.event_data["alarm_active"] = True
-                        recorder.event_data["notification_sent"] = True
-                        self.hass.async_create_task(
-                            send_event_notification(
-                                self.hass,
-                                recorder.event_data,
-                                self.notify_targets,
-                                self.dashboard_path,
+                        if not self.is_snoozed():
+                            recorder.event_data["notification_sent"] = True
+                            self.hass.async_create_task(
+                                send_event_notification(
+                                    self.hass,
+                                    recorder.event_data,
+                                    self.notify_targets,
+                                    self.dashboard_path,
+                                )
                             )
-                        )
                     if should_activate_lights(self.hass, True, self.night_start, self.night_end):
                         recorder.event_data["lights_activated"] = True
                         if self._light_controller:
@@ -411,8 +570,12 @@ class ReolinkHaSekurityCoordinator:
             lookback=cam_cfg.get(CONF_LOOKBACK, DEFAULT_LOOKBACK),
             post_roll=cam_cfg.get(CONF_POST_ROLL, DEFAULT_POST_ROLL),
             stream_keeper=self._stream_keeper,
+            event_db=self.event_db,
+            on_event_update=self.fire_event_updated,
+            on_snapshot_ready=self._on_snapshot_ready,
         )
         self.active_events[camera_name] = recorder
+        self._notify_listeners()
 
         _LOGGER.info(
             "[SEKURITY] Launching recording task for %s "
@@ -434,16 +597,17 @@ class ReolinkHaSekurityCoordinator:
             self.hass, True, self.night_start, self.night_end
         ):
             recorder.event_data["alarm_active"] = True
-            recorder.event_data["notification_sent"] = True
-            # Send notification immediately (before first segment finishes)
-            self.hass.async_create_task(
-                send_event_notification(
-                    self.hass,
-                    recorder.event_data,
-                    self.notify_targets,
-                    self.dashboard_path,
+            if not self.is_snoozed():
+                recorder.event_data["notification_sent"] = True
+                # Send notification immediately (before first segment finishes)
+                self.hass.async_create_task(
+                    send_event_notification(
+                        self.hass,
+                        recorder.event_data,
+                        self.notify_targets,
+                        self.dashboard_path,
+                    )
                 )
-            )
 
         if is_alarm_sensor and should_activate_lights(
             self.hass, True, self.night_start, self.night_end
@@ -511,6 +675,7 @@ class ReolinkHaSekurityCoordinator:
                 )
         finally:
             self.active_events.pop(camera_name, None)
+            self._notify_listeners()
             _LOGGER.info(
                 "[SEKURITY] Cleaned up event for %s "
                 "(remaining active: %d cameras: %s)",
@@ -519,7 +684,10 @@ class ReolinkHaSekurityCoordinator:
             )
 
     async def _periodic_health_check(self, now=None) -> None:
-        """Periodically check for stuck recorders and force-stop them."""
+        """Periodically check for stuck recorders and refresh NAS storage stats."""
+        await self.hass.async_add_executor_job(self._refresh_storage_stats)
+        self._notify_listeners()
+
         if not self.active_events:
             return
 
@@ -589,3 +757,7 @@ class ReolinkHaSekurityCoordinator:
         # Cancel light timer
         if self._light_controller:
             self._light_controller.cancel()
+
+        # Close SQLite event database
+        if self.event_db:
+            self.event_db.close()

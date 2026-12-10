@@ -8,8 +8,12 @@ all platform-specific keys in a single payload.
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
+from homeassistant.components.http.auth import async_sign_path
 from homeassistant.core import HomeAssistant
+
+from .const import ACTION_DISARM_ALARM, ACTION_LIGHTS_ON, ACTION_SNOOZE_15M
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,16 +65,19 @@ async def send_event_notification(
     event_data: dict,
     notify_targets: list[str],
     dashboard_path: str,
+    is_update: bool = False,
 ) -> None:
     """Send high-priority push notification to all configured devices.
 
     Works on both iOS (critical notification) and Android (high priority).
     Tap deep-links to the event in the Lovelace card.
+    When is_update=True, updates the existing notification (via tag=event_id)
+    with a signed snapshot attachment without re-alerting loudly.
     """
     event_id = event_data["event_id"]
     camera = event_data["camera"]
     event_type = event_data["event_type"]
-    snapshot = event_data.get("snapshot")
+    image_file = event_data.get("thumbnail") or event_data.get("snapshot")
 
     # Relative path is the most reliable format for clickAction and url in Companion App.
     # Ensure dashboard_path starts with a leading slash.
@@ -81,36 +88,52 @@ async def send_event_notification(
     title = f"\U0001f6a8 {event_type.title()} — {camera}"
     message = "Tap to view"
 
-    data: dict = {
-        # --- iOS (Companion App) ---
-        "push": {
+    ios_push: dict = (
+        {"interruption-level": "passive"}
+        if is_update
+        else {
             "sound": {
                 "name": "default",
                 "critical": 1,
                 "volume": 1.0,
             },
             "interruption-level": "critical",
-        },
+        }
+    )
+
+    data: dict = {
+        # --- iOS (Companion App) ---
+        "push": ios_push,
         "url": deep_link,                  # iOS deep-link on tap
         "action_data": {"event_id": event_id},
 
         # --- Android (Companion App) ---
-        "importance": "high",              # Android notification importance
+        "importance": "default" if is_update else "high",
         "priority": "high",               # FCM priority
         "ttl": 0,                         # Deliver immediately
         "channel": "alarm",               # Android notification channel
         "clickAction": deep_link,          # Android deep-link on tap
         "color": "#FF0000",               # Android accent colour
         "sticky": True,                   # Persist until dismissed
+        "alert_once": is_update,
 
         # --- Both platforms ---
         "tag": event_id,                  # Replace previous notification for same event
         "group": "reolink_ha_sekurity",   # Group notifications together
+        "actions": [
+            {"action": ACTION_DISARM_ALARM, "title": "Disarm Alarm"},
+            {"action": ACTION_LIGHTS_ON, "title": "Turn On Lights"},
+            {"action": ACTION_SNOOZE_15M, "title": "Snooze 15m"},
+        ],
     }
 
-    # Attach snapshot image if available (works on both platforms)
-    if snapshot:
-        image_url = f"/api/reolink_ha_sekurity/media/{camera}/{event_id}/{snapshot}"
+    # Attach signed snapshot image if available (works on both platforms)
+    if image_file:
+        raw_url = f"/api/reolink_ha_sekurity/media/{camera}/{event_id}/{image_file}"
+        try:
+            image_url = async_sign_path(hass, raw_url, timedelta(hours=24))
+        except Exception:
+            image_url = raw_url
         data["image"] = image_url          # Android
         data["attachment"] = {             # iOS
             "url": image_url,

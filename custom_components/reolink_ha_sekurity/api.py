@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import mimetypes
-from datetime import timedelta
+import shutil
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,11 +18,11 @@ if TYPE_CHECKING:
     from .coordinator import ReolinkHaSekurityCoordinator
 
 from .concat import merge_event_segments
+from .const import CONF_CAMERA_ENTITY
 from .sd_recovery import download_segment_from_sd
 from .metadata import (
     load_all_events,
     load_event_metadata,
-    load_events_index,
 )
 from .storage import (
     get_event_dir,
@@ -28,6 +30,25 @@ from .storage import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_MERGE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_merge_lock(event_id: str) -> asyncio.Lock:
+    lock = _MERGE_LOCKS.get(event_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MERGE_LOCKS[event_id] = lock
+    return lock
+
+
+def _sign_media_url(hass, camera_name: str, event_id: str, filename: str | None) -> str | None:
+    if not filename:
+        return None
+    raw = f"/api/reolink_ha_sekurity/media/{camera_name}/{event_id}/{filename}"
+    try:
+        return async_sign_path(hass, raw, timedelta(hours=1))
+    except Exception:
+        return raw
 
 
 class EventsAPIView(HomeAssistantView):
@@ -45,42 +66,82 @@ class EventsAPIView(HomeAssistantView):
         try:
             params = request.query
             camera = params.get("camera", None)
-            limit = int(params.get("limit", 25))
-            offset = int(params.get("offset", 0))
-
+            limit = max(1, min(int(params.get("limit", 25)), 200))
+            offset = max(0, int(params.get("offset", 0)))
             filter_type = params.get("filter", "security")
+            types_raw = params.get("types", "")
+            event_types = [t.strip() for t in types_raw.split(",") if t.strip()] or None
+            date_from = params.get("date_from") or None
+            date_to = params.get("date_to") or None
 
             if camera and camera != "all":
                 camera_names = [camera]
             else:
                 camera_names = list(self._coordinator.cameras.keys())
 
-            events = await self._coordinator.hass.async_add_executor_job(
-                load_all_events,
-                self._coordinator.media_path,
-                camera_names,
-            )
+            event_db = getattr(self._coordinator, "event_db", None)
+            if event_db is not None:
+                exclude_types = ["motion"] if (filter_type == "security" and not event_types) else None
+                pinned_only = filter_type == "pinned"
+                events, total = await self._coordinator.hass.async_add_executor_job(
+                    event_db.get_events,
+                    camera,
+                    event_types,
+                    exclude_types,
+                    date_from,
+                    date_to,
+                    pinned_only,
+                    limit,
+                    offset,
+                )
+            else:
+                all_events = await self._coordinator.hass.async_add_executor_job(
+                    load_all_events,
+                    self._coordinator.media_path,
+                    camera_names,
+                )
+                if filter_type == "security" and not event_types:
+                    all_events = [
+                        e for e in all_events
+                        if isinstance(e, dict) and e.get("event_type") != "motion"
+                    ]
+                elif filter_type == "pinned":
+                    all_events = [
+                        e for e in all_events
+                        if isinstance(e, dict) and e.get("pinned")
+                    ]
+                if event_types:
+                    all_events = [
+                        e for e in all_events
+                        if isinstance(e, dict) and e.get("event_type") in event_types
+                    ]
+                if date_from:
+                    all_events = [
+                        e for e in all_events
+                        if isinstance(e, dict) and e.get("started_at", "") >= date_from
+                    ]
+                if date_to:
+                    bound = f"{date_to}T23:59:59.999999+99:99" if len(date_to) == 10 else date_to
+                    all_events = [
+                        e for e in all_events
+                        if isinstance(e, dict) and e.get("started_at", "") <= bound
+                    ]
+                total = len(all_events)
+                events = all_events[offset : offset + limit]
 
-            if filter_type == "security":
-                events = [e for e in events if isinstance(e, dict) and e.get("event_type") != "motion"]
-
-            # Sign snapshot URLs
-            base_url = "/api/reolink_ha_sekurity/media"
+            # Sign URLs ONLY for the returned page slice
             for ev in events:
-                if isinstance(ev, dict) and ev.get("snapshot"):
-                    raw_snap = f"{base_url}/{ev.get('camera')}/{ev.get('event_id')}/{ev['snapshot']}"
-                    try:
-                        ev["snapshot_url"] = async_sign_path(
-                            self._coordinator.hass,
-                            raw_snap,
-                            timedelta(hours=1),
-                        )
-                    except Exception:
-                        ev["snapshot_url"] = raw_snap
-                elif isinstance(ev, dict):
-                    ev["snapshot_url"] = None
-
-            events = events[offset : offset + limit]
+                if not isinstance(ev, dict):
+                    continue
+                cam = ev.get("camera", "")
+                eid = ev.get("event_id", "")
+                ev["snapshot_url"] = _sign_media_url(
+                    self._coordinator.hass, cam, eid, ev.get("snapshot")
+                )
+                thumb_file = ev.get("thumbnail") or ev.get("snapshot")
+                ev["thumbnail_url"] = _sign_media_url(
+                    self._coordinator.hass, cam, eid, thumb_file
+                )
 
             active = {}
             for name, rec in getattr(self._coordinator, "active_events", {}).items():
@@ -95,11 +156,18 @@ class EventsAPIView(HomeAssistantView):
                 except Exception as e:
                     _LOGGER.warning("[SEKURITY] Error formatting active event info for %s: %s", name, e)
 
+            camera_entities = {
+                cam_name: cam_cfg.get(CONF_CAMERA_ENTITY, "")
+                for cam_name, cam_cfg in self._coordinator.cameras.items()
+            }
+
             return web.json_response(
                 {
                     "events": events,
+                    "total": total,
                     "active_events": active,
                     "cameras": list(self._coordinator.cameras.keys()),
+                    "camera_entities": camera_entities,
                 }
             )
         except Exception as exc:
@@ -135,38 +203,75 @@ class EventDetailAPIView(HomeAssistantView):
                 event_id,
             )
 
+            event_db = getattr(self._coordinator, "event_db", None)
             if metadata is None:
+                if event_db is not None:
+                    db_row = await self._coordinator.hass.async_add_executor_job(
+                        event_db.get_event, event_id
+                    )
+                    if db_row is not None:
+                        await self._coordinator.hass.async_add_executor_job(
+                            event_db.mark_media_missing, event_id, True
+                        )
+                        db_row["media_missing"] = True
+                        return web.json_response(
+                            {
+                                "metadata": db_row,
+                                "stream_url": None,
+                                "segments": [],
+                                "snapshot_url": None,
+                                "is_active": False,
+                                "media_missing": True,
+                                "camera_entity": db_row.get("camera_entity", ""),
+                            }
+                        )
                 return web.json_response({"error": "Event not found"}, status=404)
+
+            if event_db is not None:
+                db_row = await self._coordinator.hass.async_add_executor_job(
+                    event_db.get_event, event_id
+                )
+                if db_row is not None:
+                    metadata["pinned"] = db_row.get("pinned", False)
+                    if db_row.get("media_missing"):
+                        await self._coordinator.hass.async_add_executor_job(
+                            event_db.mark_media_missing, event_id, False
+                        )
 
             base_media_url = f"/api/reolink_ha_sekurity/media/{camera_name}/{event_id}"
             event_dir = get_event_dir(self._coordinator.media_path, camera_name, event_id)
             camera_entity = metadata.get("camera_entity", "")
 
-            # Filter out missing or 0-byte segment files on disk (attempting SD card recovery if needed)
+            # Check segment files in executor to avoid blocking the event loop
+            raw_segments = [
+                ({"file": seg, "duration": 30, "index": 1} if isinstance(seg, str) else seg)
+                for seg in (metadata.get("segments", []) or [])
+            ]
+            raw_segments = [s for s in raw_segments if isinstance(s, dict) and "file" in s]
+
+            def _check_segments_exist() -> list[tuple[dict, bool]]:
+                results = []
+                for seg in raw_segments:
+                    seg_path = event_dir / seg["file"]
+                    ok = False
+                    try:
+                        ok = seg_path.exists() and seg_path.stat().st_size > 1024
+                    except Exception as exc:
+                        _LOGGER.warning("[SEKURITY] Exception checking file %s: %s", seg_path, exc)
+                    results.append((seg, ok))
+                return results
+
+            checked = await self._coordinator.hass.async_add_executor_job(_check_segments_exist)
+
             valid_segments = []
-            for seg in metadata.get("segments", []) or []:
-                if isinstance(seg, str):
-                    seg = {"file": seg, "duration": 30, "index": 1}
-                if not isinstance(seg, dict) or "file" not in seg:
-                    continue
-
-                seg_file = seg["file"]
-                seg_path = event_dir / seg_file
-
-                exists = False
-                try:
-                    exists = seg_path.exists() and seg_path.stat().st_size > 1024
-                except Exception as exc:
-                    _LOGGER.warning("[SEKURITY] Exception checking file %s: %s", seg_path, exc)
-
+            for seg, exists in checked:
                 if not exists:
                     if camera_entity:
+                        seg_path = event_dir / seg["file"]
                         start_iso = metadata.get("started_at")
                         try:
-                            from datetime import datetime, timezone
                             start_dt = datetime.fromisoformat(start_iso) if start_iso else datetime.now(timezone.utc)
                         except Exception:
-                            from datetime import datetime, timezone
                             start_dt = datetime.now(timezone.utc)
                         idx = seg.get("index", 1) - 1
                         dur = seg.get("duration", 30)
@@ -192,54 +297,31 @@ class EventDetailAPIView(HomeAssistantView):
                 seg_file = seg.get("file")
                 if not seg_file:
                     continue
-                raw_url = f"{base_media_url}/{seg_file}"
-                try:
-                    signed = async_sign_path(
-                        self._coordinator.hass,
-                        raw_url,
-                        timedelta(hours=1),
-                    )
-                except Exception:
-                    signed = raw_url
-
                 segments_with_urls.append(
                     {
                         **seg,
-                        "url": signed,
+                        "url": _sign_media_url(self._coordinator.hass, camera_name, event_id, seg_file),
                     }
                 )
 
-            snapshot_url = None
-            if metadata.get("snapshot"):
-                raw_snap = f"{base_media_url}/{metadata['snapshot']}"
-                try:
-                    snapshot_url = async_sign_path(
-                        self._coordinator.hass,
-                        raw_snap,
-                        timedelta(hours=1),
-                    )
-                except Exception:
-                    snapshot_url = raw_snap
+            snapshot_url = _sign_media_url(
+                self._coordinator.hass, camera_name, event_id, metadata.get("snapshot")
+            )
 
             is_active = camera_name in getattr(self._coordinator, "active_events", {})
 
-            # Check if single stream event.mp4 exists or can be merged
+            # Check if single stream event.mp4 exists or can be merged (with per-event lock)
             stream_url = None
             if not is_active and metadata.get("segments"):
                 try:
-                    event_mp4_file = await self._coordinator.hass.async_add_executor_job(
-                        merge_event_segments, event_dir, metadata
-                    )
+                    async with _get_merge_lock(event_id):
+                        event_mp4_file = await self._coordinator.hass.async_add_executor_job(
+                            merge_event_segments, event_dir, metadata
+                        )
                     if event_mp4_file:
-                        raw_stream = f"{base_media_url}/{event_mp4_file}"
-                        try:
-                            stream_url = async_sign_path(
-                                self._coordinator.hass,
-                                raw_stream,
-                                timedelta(hours=1),
-                            )
-                        except Exception:
-                            stream_url = raw_stream
+                        stream_url = _sign_media_url(
+                            self._coordinator.hass, camera_name, event_id, event_mp4_file
+                        )
                 except Exception as exc:
                     _LOGGER.error("[SEKURITY] Failed merging segments for %s: %s", event_id, exc)
 
@@ -250,11 +332,99 @@ class EventDetailAPIView(HomeAssistantView):
                     "segments": segments_with_urls,
                     "snapshot_url": snapshot_url,
                     "is_active": is_active,
+                    "media_missing": False,
                     "camera_entity": camera_entity,
                 }
             )
         except Exception as exc:
             _LOGGER.exception("[SEKURITY] Error in EventDetailAPIView for %s: %s", event_id, exc)
+            return web.json_response({"error": f"Internal server error: {exc}"}, status=500)
+
+    async def delete(self, request, event_id: str):
+        """Delete an event from SQLite and remove its NAS directory if present."""
+        try:
+            parts = event_id.split("_")
+            if len(parts) < 3:
+                return web.json_response({"error": "Invalid event ID"}, status=400)
+            camera_name = "_".join(parts[2:])
+
+            if ".." in event_id or "/" in event_id or "\\" in event_id:
+                return web.json_response({"error": "Invalid event ID"}, status=400)
+
+            event_db = getattr(self._coordinator, "event_db", None)
+            deleted_db = False
+            if event_db is not None:
+                deleted_db = await self._coordinator.hass.async_add_executor_job(
+                    event_db.delete_event, event_id
+                )
+
+            event_dir = get_event_dir(self._coordinator.media_path, camera_name, event_id)
+
+            def _remove_dir() -> bool:
+                if event_dir.exists():
+                    shutil.rmtree(event_dir, ignore_errors=True)
+                    return True
+                return False
+
+            deleted_dir = await self._coordinator.hass.async_add_executor_job(_remove_dir)
+
+            if not deleted_db and not deleted_dir:
+                return web.json_response({"error": "Event not found"}, status=404)
+
+            if hasattr(self._coordinator, "fire_event_updated"):
+                self._coordinator.fire_event_updated(event_id, "deleted", camera_name)
+
+            return web.json_response({"deleted": True, "event_id": event_id})
+        except Exception as exc:
+            _LOGGER.exception("[SEKURITY] Error deleting event %s: %s", event_id, exc)
+            return web.json_response({"error": f"Internal server error: {exc}"}, status=500)
+
+
+class EventPinAPIView(HomeAssistantView):
+    """API endpoint to pin or unpin an event."""
+
+    url = "/api/reolink_ha_sekurity/event/{event_id}/pin"
+    name = "api:reolink_ha_sekurity:event_pin"
+    requires_auth = True
+
+    def __init__(self, coordinator: ReolinkHaSekurityCoordinator):
+        self._coordinator = coordinator
+
+    async def post(self, request, event_id: str):
+        """Toggle or set pinned status for an event."""
+        try:
+            event_db = getattr(self._coordinator, "event_db", None)
+            if event_db is None:
+                return web.json_response({"error": "Database unavailable"}, status=503)
+
+            body = {}
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+
+            existing = await self._coordinator.hass.async_add_executor_job(
+                event_db.get_event, event_id
+            )
+            if existing is None:
+                return web.json_response({"error": "Event not found"}, status=404)
+
+            if "pinned" in body:
+                new_pinned = bool(body["pinned"])
+            else:
+                new_pinned = not bool(existing.get("pinned", False))
+
+            await self._coordinator.hass.async_add_executor_job(
+                event_db.set_pinned, event_id, new_pinned
+            )
+            if hasattr(self._coordinator, "fire_event_updated"):
+                self._coordinator.fire_event_updated(
+                    event_id, "pinned" if new_pinned else "unpinned", existing.get("camera", "")
+                )
+
+            return web.json_response({"event_id": event_id, "pinned": new_pinned})
+        except Exception as exc:
+            _LOGGER.exception("[SEKURITY] Error in EventPinAPIView for %s: %s", event_id, exc)
             return web.json_response({"error": f"Internal server error: {exc}"}, status=500)
 
 
@@ -285,9 +455,13 @@ class MediaFileView(HomeAssistantView):
             if content_type is None:
                 content_type = "application/octet-stream"
 
+            headers = {"Content-Type": content_type}
+            if filename.endswith((".jpg", ".jpeg", ".mp4")):
+                headers["Cache-Control"] = "private, max-age=86400, immutable"
+
             return web.FileResponse(
                 file_path,
-                headers={"Content-Type": content_type},
+                headers=headers,
             )
         except Exception as exc:
             _LOGGER.exception("[SEKURITY] Error serving media file %s/%s/%s: %s", camera_name, event_id, filename, exc)
@@ -308,12 +482,6 @@ class ConfigAPIView(HomeAssistantView):
         try:
             config_dir = Path(self._coordinator.hass.config.config_dir)
             go2rtc_path = config_dir / "go2rtc.yaml"
-            go2rtc_content = None
-            if go2rtc_path.exists():
-                try:
-                    go2rtc_content = go2rtc_path.read_text()
-                except Exception as e:
-                    go2rtc_content = f"Error reading: {e}"
 
             return web.json_response({
                 "dashboard_path": self._coordinator.dashboard_path,
@@ -323,7 +491,6 @@ class ConfigAPIView(HomeAssistantView):
                 "cameras": list(self._coordinator.cameras.keys()),
                 "config_raw": dict(self._coordinator.config),
                 "go2rtc_exists": go2rtc_path.exists(),
-                "go2rtc_content": go2rtc_content,
             })
         except Exception as exc:
             _LOGGER.exception("[SEKURITY] Error in ConfigAPIView: %s", exc)

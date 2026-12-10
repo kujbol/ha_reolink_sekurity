@@ -13,8 +13,17 @@ DEFAULT_MERGE_WINDOW = 30  # seconds — re-fire within this window = same event
 DEFAULT_MEDIA_PATH = "camera_on_nas/reolink_ha_sekurity"  # relative to /media/
 EVENTS_INDEX_FILE = "events.json"
 EVENT_METADATA_FILE = "metadata.json"
+THUMBNAIL_FILE = "thumb.jpg"
+DB_FILENAME = f"{DOMAIN}.db"
 MAX_EVENTS_INDEX = 500  # max events kept in rolling index per camera
 DEFAULT_EVENTS_PAGE_SIZE = 25  # events shown in card by default
+
+# --- Events & Notification Actions ---
+EVENT_UPDATED = f"{DOMAIN}_event_updated"
+ACTION_DISARM_ALARM = "SEKURITY_DISARM_ALARM"
+ACTION_LIGHTS_ON = "SEKURITY_LIGHTS_ON"
+ACTION_SNOOZE_15M = "SEKURITY_SNOOZE_15M"
+DEFAULT_SNOOZE_MINUTES = 15
 
 # --- Alarm ---
 FULL_ALARM_ENTITY = f"switch.{DOMAIN}_full_alarm"

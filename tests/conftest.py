@@ -5,18 +5,19 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# Ensure custom_components is in sys.path
+# Ensure custom_components and tests dir are in sys.path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent))
 
 # Set up Home Assistant mock module imports
-import tests.ha_mock  # noqa: F401
+import ha_mock  # noqa: F401
 
 from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 
 @pytest.fixture
-def mock_hass():
+def mock_hass(tmp_path):
     """Mock Home Assistant instance."""
     hass = MagicMock()
     hass.data = {}
@@ -26,11 +27,19 @@ def mock_hass():
     hass.services = MagicMock()
     hass.services.has_service = MagicMock(return_value=True)
     hass.services.async_call = AsyncMock()
+    hass.bus = MagicMock()
+    hass.bus.async_fire = MagicMock()
+    hass.bus.async_listen = MagicMock(return_value=MagicMock())
+    hass.bus.async_listen_once = MagicMock(return_value=MagicMock())
     hass.async_create_task = MagicMock(side_effect=lambda coroutine, name=None: coroutine)
+    hass.async_create_background_task = MagicMock(side_effect=lambda coroutine, name=None: coroutine)
     hass.async_add_executor_job = AsyncMock(side_effect=lambda func, *args: func(*args))
+    hass.config_entries = MagicMock()
+    hass.config_entries.async_forward_entry_setups = AsyncMock(return_value=True)
+    hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
     hass.loop = MagicMock()
     hass.config = MagicMock()
-    hass.config.config_dir = "/config"
+    hass.config.config_dir = str(tmp_path)
     return hass
 
 

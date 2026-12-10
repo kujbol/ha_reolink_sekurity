@@ -1,11 +1,11 @@
 /**
  * Reolink HA Sekurity — Lovelace Card
  *
- * Compact event timeline with expandable detail,
- * live feed for active events, and segment playback.
+ * Compact event timeline with real-time WebSocket updates,
+ * fast SQLite-backed filtering, live multi-camera grid, and segment playback.
  */
 
-const CARD_VERSION = "0.2.18";
+const CARD_VERSION = "0.3.0";
 
 class ReolinkHaSekurityCard extends HTMLElement {
   constructor() {
@@ -14,14 +14,26 @@ class ReolinkHaSekurityCard extends HTMLElement {
     this._hass = null;
     this._config = {};
     this._events = [];
+    this._totalEvents = 0;
     this._activeEvents = {};
     this._cameras = [];
+    this._cameraEntities = {};
     this._selectedCamera = "all";
     this._selectedFilter = "security";
+    this._selectedTypes = new Set();
+    this._datePreset = "all"; // all | today | yesterday | 7d | custom
+    this._customDate = "";
+    this._viewMode = "events"; // events | live_grid
+    this._playbackRate = 1;
     this._expandedEventId = null;
     this._lastProcessedDeepLink = null;
-    this._currentSegmentIndex = 0;
     this._refreshInterval = null;
+    this._unsubWsEvents = null;
+    this._wsDebounceTimer = null;
+    this._fetchSeq = 0;
+    this._isLoading = false;
+    this._loadingDetailFor = null;
+    this._detailCache = {};
     this._limit = 25;
     this._offset = 0;
   }
@@ -49,6 +61,7 @@ class ReolinkHaSekurityCard extends HTMLElement {
         this._fetchEvents();
       }
       this._startAutoRefresh();
+      this._subscribeWsEvents();
     }
     this._updateAlarmStates();
   }
@@ -68,6 +81,9 @@ class ReolinkHaSekurityCard extends HTMLElement {
   connectedCallback() {
     this._render();
     this._checkDeepLink();
+    if (this._hass && !this._unsubWsEvents) {
+      this._subscribeWsEvents();
+    }
 
     this._onLocationChange = () => this._checkDeepLink();
     window.addEventListener("location-changed", this._onLocationChange);
@@ -77,6 +93,19 @@ class ReolinkHaSekurityCard extends HTMLElement {
   disconnectedCallback() {
     if (this._refreshInterval) {
       clearInterval(this._refreshInterval);
+      this._refreshInterval = null;
+    }
+    if (this._wsDebounceTimer) {
+      clearTimeout(this._wsDebounceTimer);
+      this._wsDebounceTimer = null;
+    }
+    if (this._unsubWsEvents) {
+      Promise.resolve(this._unsubWsEvents)
+        .then((unsub) => {
+          if (typeof unsub === "function") unsub();
+        })
+        .catch(() => {});
+      this._unsubWsEvents = null;
     }
     if (this._onLocationChange) {
       window.removeEventListener("location-changed", this._onLocationChange);
@@ -84,36 +113,135 @@ class ReolinkHaSekurityCard extends HTMLElement {
     }
   }
 
+  // --- Real-time WebSocket subscription ---
+
+  _subscribeWsEvents() {
+    if (!this._hass || !this._hass.connection || this._unsubWsEvents) return;
+    try {
+      this._unsubWsEvents = this._hass.connection.subscribeEvents(
+        () => this._scheduleRealtimeRefresh(),
+        "reolink_ha_sekurity_event_updated"
+      );
+    } catch (e) {
+      console.debug("Failed to subscribe to reolink_ha_sekurity_event_updated:", e);
+    }
+  }
+
+  _scheduleRealtimeRefresh() {
+    if (this._wsDebounceTimer) {
+      clearTimeout(this._wsDebounceTimer);
+    }
+    this._wsDebounceTimer = setTimeout(() => {
+      this._wsDebounceTimer = null;
+      this._offset = 0;
+      this._fetchEvents(false);
+    }, 400);
+  }
+
+  // --- Date & query helpers ---
+
+  _formatLocalDate(d) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  _buildQueryParams(offset) {
+    const params = new URLSearchParams({
+      camera: this._selectedCamera,
+      filter: this._selectedFilter,
+      limit: String(this._limit),
+      offset: String(offset),
+    });
+
+    if (this._selectedTypes.size > 0) {
+      params.set("types", Array.from(this._selectedTypes).join(","));
+    }
+
+    const now = new Date();
+    if (this._datePreset === "today") {
+      const today = this._formatLocalDate(now);
+      params.set("date_from", today);
+      params.set("date_to", today);
+    } else if (this._datePreset === "yesterday") {
+      const yest = new Date(now);
+      yest.setDate(now.getDate() - 1);
+      const yStr = this._formatLocalDate(yest);
+      params.set("date_from", yStr);
+      params.set("date_to", yStr);
+    } else if (this._datePreset === "7d") {
+      const weekAgo = new Date(now);
+      weekAgo.setDate(now.getDate() - 6);
+      params.set("date_from", this._formatLocalDate(weekAgo));
+      params.set("date_to", this._formatLocalDate(now));
+    } else if (this._datePreset === "custom" && this._customDate) {
+      params.set("date_from", this._customDate);
+      params.set("date_to", this._customDate);
+    }
+
+    return params;
+  }
+
   // --- Data fetching ---
 
   async _fetchEvents(forceRender = false) {
     if (!this._hass) return;
+    const seq = ++this._fetchSeq;
     try {
-      const params = new URLSearchParams({
-        camera: this._selectedCamera,
-        filter: this._selectedFilter,
-        limit: String(this._limit),
-        offset: String(this._offset),
-      });
+      const params = this._buildQueryParams(this._offset);
       const resp = await this._hass.callApi(
         "GET",
         `reolink_ha_sekurity/events?${params}`
       );
+      if (seq !== this._fetchSeq) {
+        return; // Discard stale out-of-order response
+      }
+      this._isLoading = false;
       this._events = resp.events || [];
+      this._totalEvents = typeof resp.total === "number" ? resp.total : this._events.length;
       this._activeEvents = resp.active_events || {};
       this._cameras = resp.cameras || [];
-      
-      // Do not re-render if an event is currently expanded to prevent interrupting playback,
-      // unless forceRender is true (needed for initial load and deep link changes).
+      this._cameraEntities = resp.camera_entities || {};
+
+      // Do not re-render while an event is expanded unless forceRender is true
       if (!this._expandedEventId || forceRender) {
         this._render();
       }
     } catch (e) {
+      if (seq !== this._fetchSeq) return;
+      this._isLoading = false;
       if (e.name === "AbortError" || e.message?.includes("AbortError")) {
         console.debug("Fetch events aborted (likely due to rapid navigation)");
         return;
       }
       console.error("Failed to fetch events:", e);
+    }
+  }
+
+  async _fetchMoreEvents() {
+    if (!this._hass) return;
+    const seq = this._fetchSeq;
+    try {
+      const params = this._buildQueryParams(this._offset);
+      const resp = await this._hass.callApi(
+        "GET",
+        `reolink_ha_sekurity/events?${params}`
+      );
+      if (seq !== this._fetchSeq) {
+        return; // Filter/camera changed while paginating
+      }
+      const newEvents = resp.events || [];
+      this._totalEvents = typeof resp.total === "number" ? resp.total : this._events.length + newEvents.length;
+      const existingIds = new Set(this._events.map((ev) => ev.event_id));
+      for (const ev of newEvents) {
+        if (!existingIds.has(ev.event_id)) {
+          this._events.push(ev);
+        }
+      }
+      this._render();
+    } catch (e) {
+      console.error("Failed to fetch more events:", e);
     }
   }
 
@@ -135,30 +263,39 @@ class ReolinkHaSekurityCard extends HTMLElement {
   }
 
   _startAutoRefresh() {
-    this._refreshInterval = setInterval(() => this._fetchEvents(), 30000);
+    // Fallback poll every 120s; primary updates come via WebSocket events
+    this._refreshInterval = setInterval(() => this._fetchEvents(), 120000);
   }
 
   _checkDeepLink() {
-    if (this._hass) {
-      this._hass.callService("system_log", "write", {
-        level: "warning",
-        message: `[SEKURITY-CARD] _checkDeepLink: href=${window.location.href}, search=${window.location.search}, hash=${window.location.hash}`
-      });
-    }
     const params = new URLSearchParams(window.location.search);
     const eventId = params.get("event_id");
     if (eventId && this._lastProcessedDeepLink !== eventId) {
       this._lastProcessedDeepLink = eventId;
       if (this._expandedEventId !== eventId) {
         this._expandedEventId = eventId;
-        const parts = eventId.split('_');
+        this._viewMode = "events";
+        const parts = eventId.split("_");
         if (parts.length >= 3) {
-          this._selectedCamera = parts.slice(2).join('_');
+          this._selectedCamera = parts.slice(2).join("_");
         }
         this._selectedFilter = "all"; // Ensure we can see the deep-linked event
+        this._selectedTypes.clear();
+        this._datePreset = "all";
+        this._offset = 0;
         this._fetchEvents(true); // Force render for deep links
       }
     }
+  }
+
+  _applyFilterChange() {
+    this._expandedEventId = null;
+    this._lastProcessedDeepLink = null;
+    this._updateUrlParam(null);
+    this._offset = 0;
+    this._isLoading = true;
+    this._render();
+    this._fetchEvents(true);
   }
 
   // --- Alarm state ---
@@ -183,6 +320,47 @@ class ReolinkHaSekurityCard extends HTMLElement {
     await this._hass.callService("switch", "toggle", {
       entity_id: entityId,
     });
+  }
+
+  // --- Event actions (Pin / Delete) ---
+
+  async _togglePinEvent(eventId) {
+    if (!this._hass) return;
+    try {
+      const resp = await this._hass.callApi(
+        "POST",
+        `reolink_ha_sekurity/event/${eventId}/pin`,
+        {}
+      );
+      const ev = this._events.find((e) => e.event_id === eventId);
+      if (ev) ev.pinned = !!resp.pinned;
+      if (this._detailCache[eventId]?.metadata) {
+        this._detailCache[eventId].metadata.pinned = !!resp.pinned;
+      }
+      this._render();
+    } catch (e) {
+      console.error("Failed to toggle pin:", e);
+    }
+  }
+
+  async _deleteEvent(eventId) {
+    if (!this._hass) return;
+    try {
+      await this._hass.callApi(
+        "DELETE",
+        `reolink_ha_sekurity/event/${eventId}`
+      );
+      delete this._detailCache[eventId];
+      this._events = this._events.filter((e) => e.event_id !== eventId);
+      this._totalEvents = Math.max(0, this._totalEvents - 1);
+      if (this._expandedEventId === eventId) {
+        this._expandedEventId = null;
+        this._updateUrlParam(null);
+      }
+      this._render();
+    } catch (e) {
+      console.error("Failed to delete event:", e);
+    }
   }
 
   // --- Rendering ---
@@ -216,7 +394,9 @@ class ReolinkHaSekurityCard extends HTMLElement {
         display: flex;
         justify-content: space-between;
         align-items: center;
-        padding: 16px;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 14px 16px;
         border-bottom: 1px solid var(--border);
       }
       .header h2 {
@@ -226,11 +406,17 @@ class ReolinkHaSekurityCard extends HTMLElement {
         align-items: center;
         gap: 8px;
       }
+      .header-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
       .alarm-toggles {
         display: flex;
-        gap: 8px;
+        gap: 6px;
       }
-      .alarm-btn {
+      .alarm-btn, .mode-btn {
         display: flex;
         align-items: center;
         gap: 4px;
@@ -243,6 +429,11 @@ class ReolinkHaSekurityCard extends HTMLElement {
         font-weight: 500;
         cursor: pointer;
         transition: all 0.2s ease;
+      }
+      .mode-btn.active {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: white;
       }
       .alarm-btn.active {
         background: var(--danger);
@@ -262,38 +453,79 @@ class ReolinkHaSekurityCard extends HTMLElement {
         0%, 100% { opacity: 1; }
         50% { opacity: 0.4; }
       }
-      .camera-tabs-container {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        border-bottom: 1px solid var(--border);
-        padding-right: 16px;
-      }
-      .camera-tabs {
+      .camera-row {
         display: flex;
         flex-wrap: wrap;
         gap: 6px;
         padding: 8px 16px;
+        border-bottom: 1px solid var(--border);
       }
-      .filter-tabs {
+      .filter-toolbar {
         display: flex;
         flex-wrap: wrap;
-        gap: 6px;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 16px;
+        border-bottom: 1px solid var(--border);
+        background: rgba(255,255,255,0.02);
+      }
+      .filter-group {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
       }
       .camera-tab {
-        padding: 4px 12px;
+        padding: 4px 10px;
         border-radius: 14px;
-        border: none;
+        border: 1px solid transparent;
         background: transparent;
         color: var(--text-secondary);
         font-size: 12px;
         cursor: pointer;
         white-space: nowrap;
-        transition: all 0.2s ease;
+        transition: all 0.15s ease;
+      }
+      .camera-tab:hover {
+        background: rgba(255,255,255,0.06);
       }
       .camera-tab.active {
         background: var(--accent);
         color: white;
+      }
+      .chip-btn {
+        padding: 3px 8px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 11px;
+        cursor: pointer;
+        transition: all 0.15s ease;
+      }
+      .chip-btn.active {
+        background: rgba(10, 132, 255, 0.22);
+        border-color: var(--accent);
+        color: var(--text-primary);
+      }
+      .date-input {
+        background: rgba(255,255,255,0.06);
+        border: 1px solid var(--border);
+        color: var(--text-primary);
+        border-radius: 8px;
+        padding: 2px 6px;
+        font-size: 11px;
+      }
+      .loading-bar {
+        height: 2px;
+        width: 100%;
+        background: linear-gradient(90deg, transparent, var(--accent), transparent);
+        animation: loading-slide 1s infinite linear;
+      }
+      @keyframes loading-slide {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(100%); }
       }
       .events-list {
         max-height: 600px;
@@ -317,14 +549,14 @@ class ReolinkHaSekurityCard extends HTMLElement {
         border-bottom: none;
       }
       .event-thumb {
-        width: 48px; height: 36px;
+        width: 56px; height: 38px;
         border-radius: 6px;
         background: var(--surface);
         object-fit: cover;
         flex-shrink: 0;
       }
       .event-thumb-placeholder {
-        width: 48px; height: 36px;
+        width: 56px; height: 38px;
         border-radius: 6px;
         background: var(--surface);
         display: flex;
@@ -340,6 +572,9 @@ class ReolinkHaSekurityCard extends HTMLElement {
       .event-info .type {
         font-size: 13px;
         font-weight: 500;
+        display: flex;
+        align-items: center;
+        gap: 6px;
       }
       .event-info .camera-name {
         font-size: 11px;
@@ -384,6 +619,12 @@ class ReolinkHaSekurityCard extends HTMLElement {
         .media-grid {
           grid-template-columns: 1fr 1fr;
         }
+      }
+      .live-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 10px;
+        padding: 12px 16px;
       }
       .media-panel {
         position: relative;
@@ -488,6 +729,42 @@ class ReolinkHaSekurityCard extends HTMLElement {
       .timeline-info .segment-indicator {
         opacity: 0.6;
       }
+      .player-controls-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      .speed-group, .action-group {
+        display: flex;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+      .speed-btn, .action-btn {
+        padding: 3px 8px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: rgba(255,255,255,0.04);
+        color: var(--text-primary);
+        font-size: 11px;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      .speed-btn.active {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: white;
+      }
+      .action-btn.pinned {
+        border-color: var(--warning);
+        color: var(--warning);
+      }
+      .action-btn.danger {
+        border-color: rgba(255,69,58,0.4);
+        color: var(--danger);
+      }
       .recording-pulse {
         display: inline-block;
         width: 6px; height: 6px;
@@ -509,15 +786,24 @@ class ReolinkHaSekurityCard extends HTMLElement {
       }
       .load-more:hover { text-decoration: underline; }
       .empty-state {
-        padding: 40px 16px;
+        padding: 28px 16px;
         text-align: center;
         color: var(--text-secondary);
         font-size: 13px;
       }
+      .media-missing-box {
+        padding: 16px;
+        border-radius: 8px;
+        border: 1px dashed var(--border);
+        text-align: center;
+        color: var(--text-secondary);
+        font-size: 12px;
+        margin-bottom: 8px;
+      }
       .detail-meta {
         font-size: 11px;
         color: var(--text-secondary);
-        margin-bottom: 4px;
+        margin-top: 6px;
       }
     `;
 
@@ -539,7 +825,7 @@ class ReolinkHaSekurityCard extends HTMLElement {
       return `${Math.floor(diffSec / 86400)} days ago`;
     };
 
-    // Build camera tabs
+    // Camera tabs
     const cameraTabs = ["all", ...this._cameras]
       .map(
         (c) => `<button class="camera-tab ${this._selectedCamera === c ? "active" : ""}"
@@ -547,42 +833,101 @@ class ReolinkHaSekurityCard extends HTMLElement {
       )
       .join("");
 
+    // Preset filter tabs
     const filterTabs = `
-      <button class="camera-tab ${this._selectedFilter === 'all' ? "active" : ""}" data-filter="all">All Events</button>
-      <button class="camera-tab ${this._selectedFilter === 'security' ? "active" : ""}" data-filter="security">Security Events</button>
+      <button class="camera-tab ${this._selectedFilter === "security" && this._selectedTypes.size === 0 ? "active" : ""}" data-filter="security">Security</button>
+      <button class="camera-tab ${this._selectedFilter === "all" && this._selectedTypes.size === 0 ? "active" : ""}" data-filter="all">All</button>
+      <button class="camera-tab ${this._selectedFilter === "pinned" ? "active" : ""}" data-filter="pinned">📌 Pinned</button>
     `;
 
-    // Build event rows
-    let eventsHtml = "";
-    if (this._events.length === 0) {
-      eventsHtml = `<div class="empty-state">No events recorded yet</div>`;
-    } else {
-      for (const ev of this._events) {
-        const isActive = Object.values(this._activeEvents).some(
-          (a) => a.event_id === ev.event_id
-        );
-        const isExpanded = this._expandedEventId === ev.event_id;
-        const thumbHtml = ev.snapshot_url
-          ? `<img class="event-thumb"
-               src="${ev.snapshot_url}"
-               alt="" loading="lazy" onerror="this.style.display='none'">`
-          : `<div class="event-thumb-placeholder">${eventTypeIcon(ev.event_type)}</div>`;
+    // Multi-select type chips
+    const typeOptions = ["person", "vehicle", "visitor", "animal", "pet", "motion"];
+    const typeChips = typeOptions
+      .map(
+        (t) => `<button class="chip-btn ${this._selectedTypes.has(t) ? "active" : ""}" data-type="${t}">${eventTypeIcon(t)} ${t}</button>`
+      )
+      .join("");
 
-        eventsHtml += `
-          <div class="event-row ${isActive ? "active-event" : ""} ${isExpanded ? "expanded" : ""}"
-               data-event-id="${ev.event_id}">
-            ${thumbHtml}
-            <div class="event-info">
-              <div class="type">${eventTypeIcon(ev.event_type)} ${(ev.event_type || "motion").replace(/^\w/, c => c.toUpperCase())}</div>
-              <div class="camera-name">${(ev.camera || "").replace(/_/g, " ")}</div>
-            </div>
-            ${isActive ? '<span class="event-badge badge-live">LIVE</span>' : ""}
-            <span class="event-badge ${eventTypeBadgeClass(ev.event_type)}">${ev.event_type || "motion"}</span>
-            <div class="event-time">${relativeTime(ev.started_at)}</div>
-          </div>
-          ${isExpanded ? `<div class="event-detail" id="detail-${ev.event_id}"><div class="empty-state">Loading...</div></div>` : ""}
-        `;
+    // Date presets
+    const datePresets = [
+      { id: "all", label: "Any date" },
+      { id: "today", label: "Today" },
+      { id: "yesterday", label: "Yesterday" },
+      { id: "7d", label: "7d" },
+    ]
+      .map(
+        (p) => `<button class="chip-btn ${this._datePreset === p.id ? "active" : ""}" data-date-preset="${p.id}">${p.label}</button>`
+      )
+      .join("");
+
+    let bodyHtml = "";
+    if (this._viewMode === "live_grid") {
+      const entries = Object.entries(this._cameraEntities);
+      if (entries.length === 0) {
+        bodyHtml = `<div class="empty-state">No cameras configured</div>`;
+      } else {
+        bodyHtml = `<div class="live-grid">${entries
+          .map(
+            ([camName, entityId]) => `
+            <div class="media-panel">
+              <div class="media-panel-label live-label">🔴 ${camName.replace(/_/g, " ")}</div>
+              <ha-camera-stream class="live-feed" data-live-entity="${entityId}" allow-exoplayer="true" muted="true"></ha-camera-stream>
+            </div>`
+          )
+          .join("")}</div>`;
       }
+    } else {
+      let eventsHtml = "";
+      if (this._events.length === 0) {
+        eventsHtml = `<div class="empty-state">${this._isLoading ? "Loading events..." : "No events match current filters"}</div>`;
+      } else {
+        for (const ev of this._events) {
+          const isActive = Object.values(this._activeEvents).some(
+            (a) => a.event_id === ev.event_id
+          );
+          const isExpanded = this._expandedEventId === ev.event_id;
+          const thumbSrc = ev.thumbnail_url || ev.snapshot_url;
+          const thumbHtml = thumbSrc
+            ? `<img class="event-thumb"
+                 src="${thumbSrc}"
+                 alt="" loading="lazy" onerror="this.style.display='none'">`
+            : `<div class="event-thumb-placeholder">${eventTypeIcon(ev.event_type)}</div>`;
+
+          eventsHtml += `
+            <div class="event-row ${isActive ? "active-event" : ""} ${isExpanded ? "expanded" : ""}"
+                 data-event-id="${ev.event_id}">
+              ${thumbHtml}
+              <div class="event-info">
+                <div class="type">
+                  <span>${eventTypeIcon(ev.event_type)} ${(ev.event_type || "motion").replace(/^\w/, (c) => c.toUpperCase())}</span>
+                  ${ev.pinned ? '<span title="Pinned">📌</span>' : ""}
+                </div>
+                <div class="camera-name">${(ev.camera || "").replace(/_/g, " ")}</div>
+              </div>
+              ${isActive ? '<span class="event-badge badge-live">LIVE</span>' : ""}
+              <span class="event-badge ${eventTypeBadgeClass(ev.event_type)}">${ev.event_type || "motion"}</span>
+              <div class="event-time">${relativeTime(ev.started_at)}</div>
+            </div>
+            ${isExpanded ? `<div class="event-detail" id="detail-${ev.event_id}"><div class="empty-state">Loading...</div></div>` : ""}
+          `;
+        }
+      }
+
+      const hasMore = this._events.length < this._totalEvents;
+      bodyHtml = `
+        <div class="camera-row">${cameraTabs}</div>
+        <div class="filter-toolbar">
+          <div class="filter-group">${filterTabs}</div>
+          <div class="filter-group">${typeChips}</div>
+          <div class="filter-group">
+            ${datePresets}
+            <input type="date" class="date-input" id="custom-date-input" value="${this._customDate}">
+          </div>
+        </div>
+        ${this._isLoading ? '<div class="loading-bar"></div>' : ""}
+        <div class="events-list">${eventsHtml}</div>
+        ${hasMore ? `<button class="load-more">Load more (${this._events.length} / ${this._totalEvents})</button>` : ""}
+      `;
     }
 
     this.shadowRoot.innerHTML = `
@@ -591,24 +936,33 @@ class ReolinkHaSekurityCard extends HTMLElement {
         <div class="card">
           <div class="header">
             <h2>🔒 Reolink HA Sekurity</h2>
-            <div class="alarm-toggles">
-              <button class="alarm-btn ${this._fullAlarmOn ? "active" : ""}" id="toggle-full">
-                <span class="dot"></span>Full
+            <div class="header-controls">
+              <button class="mode-btn ${this._viewMode === "live_grid" ? "active" : ""}" id="toggle-live-grid">
+                ${this._viewMode === "live_grid" ? "📋 Events" : "📺 Live Grid"}
               </button>
-              <button class="alarm-btn ${this._nightAlarmOn ? "active" : ""}" id="toggle-night">
-                <span class="dot"></span>Night
-              </button>
+              <div class="alarm-toggles">
+                <button class="alarm-btn ${this._fullAlarmOn ? "active" : ""}" id="toggle-full">
+                  <span class="dot"></span>Full
+                </button>
+                <button class="alarm-btn ${this._nightAlarmOn ? "active" : ""}" id="toggle-night">
+                  <span class="dot"></span>Night
+                </button>
+              </div>
             </div>
           </div>
-          <div class="camera-tabs-container">
-            <div class="camera-tabs">${cameraTabs}</div>
-            <div class="filter-tabs">${filterTabs}</div>
-          </div>
-          <div class="events-list">${eventsHtml}</div>
-          ${this._events.length >= this._limit ? `<button class="load-more">Load more</button>` : ""}
+          ${bodyHtml}
         </div>
       </ha-card>
     `;
+
+    // Bind live-grid camera streams
+    if (this._viewMode === "live_grid" && this._hass) {
+      this.shadowRoot.querySelectorAll("ha-camera-stream[data-live-entity]").forEach((el) => {
+        const entityId = el.dataset.liveEntity;
+        el.hass = this._hass;
+        el.stateObj = this._hass.states[entityId];
+      });
+    }
 
     const newList = this.shadowRoot.querySelector(".events-list");
     if (newList && savedScrollTop !== null) {
@@ -619,12 +973,20 @@ class ReolinkHaSekurityCard extends HTMLElement {
     }
 
     // --- Event listeners ---
+    const liveGridBtn = this.shadowRoot.getElementById("toggle-live-grid");
+    if (liveGridBtn) {
+      liveGridBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._viewMode = this._viewMode === "live_grid" ? "events" : "live_grid";
+        this._render();
+      });
+    }
+
     this.shadowRoot.querySelectorAll(".camera-tab[data-camera]").forEach((tab) => {
       tab.addEventListener("click", (e) => {
         e.stopPropagation();
         this._selectedCamera = tab.dataset.camera;
-        this._offset = 0;
-        this._fetchEvents();
+        this._applyFilterChange();
       });
     });
 
@@ -632,10 +994,50 @@ class ReolinkHaSekurityCard extends HTMLElement {
       tab.addEventListener("click", (e) => {
         e.stopPropagation();
         this._selectedFilter = tab.dataset.filter;
-        this._offset = 0;
-        this._fetchEvents();
+        this._selectedTypes.clear();
+        this._applyFilterChange();
       });
     });
+
+    this.shadowRoot.querySelectorAll(".chip-btn[data-type]").forEach((chip) => {
+      chip.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const t = chip.dataset.type;
+        if (this._selectedTypes.has(t)) {
+          this._selectedTypes.delete(t);
+        } else {
+          this._selectedTypes.add(t);
+        }
+        this._applyFilterChange();
+      });
+    });
+
+    this.shadowRoot.querySelectorAll(".chip-btn[data-date-preset]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._datePreset = btn.dataset.datePreset;
+        if (this._datePreset !== "custom") {
+          this._customDate = "";
+        }
+        this._applyFilterChange();
+      });
+    });
+
+    const customDateInput = this.shadowRoot.getElementById("custom-date-input");
+    if (customDateInput) {
+      customDateInput.addEventListener("change", (e) => {
+        e.stopPropagation();
+        const val = customDateInput.value;
+        if (val) {
+          this._customDate = val;
+          this._datePreset = "custom";
+        } else {
+          this._customDate = "";
+          this._datePreset = "all";
+        }
+        this._applyFilterChange();
+      });
+    }
 
     this.shadowRoot.querySelectorAll(".event-row").forEach((row) => {
       row.addEventListener("click", (e) => {
@@ -651,7 +1053,6 @@ class ReolinkHaSekurityCard extends HTMLElement {
           this._lastProcessedDeepLink = eventId;
           this._updateUrlParam(eventId);
           this._render();
-          this._loadEventDetail(eventId);
         }
       });
     });
@@ -681,52 +1082,44 @@ class ReolinkHaSekurityCard extends HTMLElement {
       });
     }
 
-    // Auto-load detail for deep-linked event
-    if (this._expandedEventId) {
+    // Load detail once for whichever event is currently expanded
+    if (this._viewMode === "events" && this._expandedEventId) {
       this._loadEventDetail(this._expandedEventId);
     }
   }
 
-  async _fetchMoreEvents() {
-    if (!this._hass) return;
-    try {
-      const params = new URLSearchParams({
-        camera: this._selectedCamera,
-        filter: this._selectedFilter,
-        limit: String(this._limit),
-        offset: String(this._offset),
-      });
-      const resp = await this._hass.callApi(
-        "GET",
-        `reolink_ha_sekurity/events?${params}`
-      );
-      const newEvents = resp.events || [];
-      this._events = [...this._events, ...newEvents];
-      this._render();
-    } catch (e) {
-      console.error("Failed to fetch more events:", e);
-    }
-  }
-
   async _loadEventDetail(eventId) {
-    const detail = await this._fetchEventDetail(eventId);
-    if (!detail) return;
+    if (this._loadingDetailFor === eventId) return;
+    this._loadingDetailFor = eventId;
+    let detail = null;
+    try {
+      detail = await this._fetchEventDetail(eventId);
+    } finally {
+      if (this._loadingDetailFor === eventId) {
+        this._loadingDetailFor = null;
+      }
+    }
+    if (!detail || this._expandedEventId !== eventId) return;
 
+    this._detailCache[eventId] = detail;
     const container = this.shadowRoot.getElementById(`detail-${eventId}`);
     if (!container) return;
 
-    const { metadata, stream_url, segments, snapshot_url, is_active, camera_entity } = detail;
+    const { metadata, stream_url, segments, is_active, media_missing, camera_entity } = detail;
 
     let html = "";
-
     const hasLive = is_active && camera_entity;
     const hasSegments = (segments && segments.length > 0) || !!stream_url;
 
-    // Build media panels
-    if (hasLive || hasSegments) {
+    if (media_missing) {
+      html += `
+        <div class="media-missing-box">
+          Recording files were removed from NAS (manual retention).
+        </div>
+      `;
+    } else if (hasLive || hasSegments) {
       html += `<div class="media-grid">`;
 
-      // Live feed panel
       if (hasLive) {
         html += `
           <div class="media-panel">
@@ -736,15 +1129,13 @@ class ReolinkHaSekurityCard extends HTMLElement {
         `;
       }
 
-      // Recorded segments panel — seamless player
       if (hasSegments) {
         const totalDuration = (segments && segments.length > 0)
           ? segments.reduce((sum, s) => sum + (s.duration || 30), 0)
           : 30;
         const videoSrc = stream_url || (segments && segments[0] ? segments[0].url : "");
 
-        // Build timeline ticks for segment boundaries
-        let ticksHtml = '';
+        let ticksHtml = "";
         if (segments && segments.length > 1 && !stream_url) {
           let accum = 0;
           for (let i = 1; i < segments.length; i++) {
@@ -756,7 +1147,7 @@ class ReolinkHaSekurityCard extends HTMLElement {
 
         html += `
           <div class="media-panel">
-            <div class="media-panel-label">▶ Recording${is_active ? ' <span class="recording-pulse"></span>' : ''}</div>
+            <div class="media-panel-label">▶ Recording${is_active ? ' <span class="recording-pulse"></span>' : ""}</div>
             <div class="video-player-container" id="vpc-${eventId}">
               <video class="active-player" id="player-${eventId}" controls autoplay playsinline src="${videoSrc}"></video>
               ${stream_url ? "" : `<video class="hidden-preload" id="preload-${eventId}" preload="auto" playsinline></video>`}
@@ -769,12 +1160,11 @@ class ReolinkHaSekurityCard extends HTMLElement {
             <div class="timeline-info">
               <span id="time-current-${eventId}">0:00</span>
               <span class="segment-indicator" id="seg-info-${eventId}">${stream_url ? "Continuous Stream" : `Segment 1/${segments ? segments.length : 1}`}</span>
-              <span id="time-total-${eventId}">${Math.floor(totalDuration / 60)}:${String(Math.floor(totalDuration % 60)).padStart(2, '0')}</span>
+              <span id="time-total-${eventId}">${Math.floor(totalDuration / 60)}:${String(Math.floor(totalDuration % 60)).padStart(2, "0")}</span>
             </div>
           </div>
         `;
       } else if (hasLive) {
-        // Active event but no segments yet — show placeholder
         html += `
           <div class="media-panel">
             <div class="media-panel-label">▶ Recording</div>
@@ -788,17 +1178,61 @@ class ReolinkHaSekurityCard extends HTMLElement {
       html += `<div class="empty-state">No segments available</div>`;
     }
 
-    // Metadata
+    const downloadUrl = stream_url || (segments && segments[0] ? segments[0].url : "");
+    const speeds = [0.5, 1, 2, 4, 8];
+    const speedBtns = hasSegments && !media_missing
+      ? `<div class="speed-group">${speeds
+          .map(
+            (s) => `<button class="speed-btn ${this._playbackRate === s ? "active" : ""}" data-speed="${s}">${s}×</button>`
+          )
+          .join("")}</div>`
+      : `<div></div>`;
+
+    const isPinned = !!metadata.pinned;
     html += `
+      <div class="player-controls-row">
+        ${speedBtns}
+        <div class="action-group">
+          <button class="action-btn ${isPinned ? "pinned" : ""}" id="pin-${eventId}">
+            ${isPinned ? "📌 Unpin" : "📌 Pin"}
+          </button>
+          ${downloadUrl && !media_missing ? `<a class="action-btn" href="${downloadUrl}" download="${eventId}.mp4">⬇ Download</a>` : ""}
+          <button class="action-btn danger" id="delete-${eventId}">
+            ${media_missing ? "🗑 Remove from index" : "🗑 Delete"}
+          </button>
+        </div>
+      </div>
       <div class="detail-meta">
         Started: ${metadata.started_at ? new Date(metadata.started_at).toLocaleString() : "—"}
         ${metadata.ended_at ? " | Ended: " + new Date(metadata.ended_at).toLocaleString() : ""}
-        | Segments: ${(metadata.segments || []).length}
+        | Segments: ${(metadata.segments || []).length || metadata.segment_count || 0}
         | Type: ${metadata.event_type}
       </div>
     `;
 
     container.innerHTML = html;
+
+    // Action button handlers
+    const pinBtn = container.querySelector(`#pin-${eventId}`);
+    if (pinBtn) {
+      pinBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._togglePinEvent(eventId);
+      });
+    }
+
+    const delBtn = container.querySelector(`#delete-${eventId}`);
+    if (delBtn) {
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (delBtn.dataset.armed === "1" || media_missing) {
+          this._deleteEvent(eventId);
+        } else {
+          delBtn.dataset.armed = "1";
+          delBtn.textContent = "Confirm delete?";
+        }
+      });
+    }
 
     // Bind ha-camera-stream properties
     const streamEl = container.querySelector(`#live-${eventId}`);
@@ -807,7 +1241,6 @@ class ReolinkHaSekurityCard extends HTMLElement {
       streamEl.stateObj = this._hass.states[camera_entity];
     }
 
-    // Wire up seamless segment playback with preloading
     const player = container.querySelector(`#player-${eventId}`);
     const preloadEl = container.querySelector(`#preload-${eventId}`);
     const progressBar = container.querySelector(`#progress-${eventId}`);
@@ -823,13 +1256,29 @@ class ReolinkHaSekurityCard extends HTMLElement {
       });
     }
 
+    // Playback speed buttons
+    container.querySelectorAll(".speed-btn[data-speed]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const rate = parseFloat(btn.dataset.speed) || 1;
+        this._playbackRate = rate;
+        if (player) player.playbackRate = rate;
+        if (preloadEl) preloadEl.playbackRate = rate;
+        container.querySelectorAll(".speed-btn").forEach((b) => {
+          b.classList.toggle("active", parseFloat(b.dataset.speed) === rate);
+        });
+      });
+    });
+
     if (player && (stream_url || (segments && segments.length > 0))) {
+      player.playbackRate = this._playbackRate;
+      if (preloadEl) preloadEl.playbackRate = this._playbackRate;
+
       let currentSeg = 0;
       const totalDuration = (segments && segments.length > 0)
         ? segments.reduce((sum, s) => sum + (s.duration || 30), 0)
         : 30;
 
-      // Calculate cumulative start times for each segment
       const segStartTimes = [0];
       if (segments && segments.length > 0) {
         for (let i = 1; i < segments.length; i++) {
@@ -837,7 +1286,6 @@ class ReolinkHaSekurityCard extends HTMLElement {
         }
       }
 
-      // Preload next segment
       const preloadNext = () => {
         if (!stream_url && preloadEl && segments && currentSeg + 1 < segments.length) {
           preloadEl.src = segments[currentSeg + 1].url;
@@ -845,16 +1293,14 @@ class ReolinkHaSekurityCard extends HTMLElement {
         }
       };
 
-      // Format time as M:SS
       const fmtTime = (sec) => {
         const m = Math.floor(sec / 60);
         const s = Math.floor(sec % 60);
-        return `${m}:${String(s).padStart(2, '0')}`;
+        return `${m}:${String(s).padStart(2, "0")}`;
       };
 
-      // Update timeline progress
       const updateProgress = () => {
-        if (!player || player.paused && player.ended) return;
+        if (!player || (player.paused && player.ended)) return;
         const globalTime = stream_url
           ? (player.currentTime || 0)
           : (segStartTimes[currentSeg] || 0) + (player.currentTime || 0);
@@ -870,47 +1316,40 @@ class ReolinkHaSekurityCard extends HTMLElement {
         }
       };
 
-      player.addEventListener('timeupdate', updateProgress);
-      player.addEventListener('loadeddata', () => {
+      player.addEventListener("timeupdate", updateProgress);
+      player.addEventListener("loadeddata", () => {
+        player.playbackRate = this._playbackRate;
         preloadNext();
         updateProgress();
       });
 
-      // Preload first next segment
       preloadNext();
 
-      // Error recovery: if stream or segment fails to load/play, try fallback
-      player.addEventListener('error', (e) => {
+      player.addEventListener("error", () => {
         console.warn(`[SEKURITY] Video playback error for ${eventId}:`, player.error);
         if (stream_url && player.src.includes("event.mp4") && segments && segments.length > 0) {
-          console.info(`[SEKURITY] Falling back from stream_url to segment 1 for ${eventId}`);
           player.src = segments[0].url;
           player.play().catch(() => {});
         } else if (segments && currentSeg + 1 < segments.length) {
           currentSeg++;
-          console.info(`[SEKURITY] Skipping unplayable segment ${currentSeg + 1} for ${eventId}`);
           player.src = segments[currentSeg].url;
           player.play().catch(() => {});
         }
       });
 
-      // Segment transition or completion
-      player.addEventListener('ended', () => {
+      player.addEventListener("ended", () => {
         if (stream_url) return;
         currentSeg++;
         if (segments && currentSeg < segments.length) {
-          // Swap: use the preloaded source
           player.src = segments[currentSeg].url;
+          player.playbackRate = this._playbackRate;
           player.play().catch(() => {});
-          // Preload the one after that
           preloadNext();
         } else if (is_active) {
-          // Caught up to live — refresh to check for new segments
           setTimeout(() => this._loadEventDetail(eventId), 5000);
         }
       });
 
-      // Allow clicking and touch dragging on timeline to seek smoothly
       if (timelineBar) {
         let isDragging = false;
 
@@ -921,7 +1360,6 @@ class ReolinkHaSekurityCard extends HTMLElement {
           const maxDuration = stream_url ? (player.duration || totalDuration) : totalDuration;
           const targetTime = clickPct * maxDuration;
 
-          // Update UI immediately during drag
           if (progressBar) progressBar.style.width = `${clickPct * 100}%`;
           if (handlePin) handlePin.style.left = `${clickPct * 100}%`;
           if (timeCurrentEl) timeCurrentEl.textContent = fmtTime(targetTime);
@@ -932,7 +1370,6 @@ class ReolinkHaSekurityCard extends HTMLElement {
             return;
           }
 
-          // Find which segment targetTime falls into
           let targetSeg = 0;
           if (segments && segments.length > 0) {
             for (let i = segments.length - 1; i >= 0; i--) {
@@ -948,11 +1385,15 @@ class ReolinkHaSekurityCard extends HTMLElement {
           if (targetSeg !== currentSeg && segments && segments[targetSeg]) {
             currentSeg = targetSeg;
             player.src = segments[currentSeg].url;
-            player.addEventListener('loadeddata', function seekOnLoad() {
-              player.currentTime = segLocalTime;
-              if (player.paused && !isDragging) player.play().catch(() => {});
-              player.removeEventListener('loadeddata', seekOnLoad);
-            });
+            player.addEventListener(
+              "loadeddata",
+              () => {
+                player.currentTime = segLocalTime;
+                player.playbackRate = this._playbackRate || 1;
+                if (player.paused && !isDragging) player.play().catch(() => {});
+              },
+              { once: true }
+            );
           } else {
             player.currentTime = segLocalTime;
           }
@@ -988,24 +1429,23 @@ class ReolinkHaSekurityCard extends HTMLElement {
           if (player.paused) player.play().catch(() => {});
         };
 
-        timelineBar.addEventListener('pointerdown', handlePointerDown);
-        timelineBar.addEventListener('pointermove', handlePointerMove);
-        timelineBar.addEventListener('pointerup', handlePointerUp);
-        timelineBar.addEventListener('pointercancel', handlePointerUp);
+        timelineBar.addEventListener("pointerdown", handlePointerDown);
+        timelineBar.addEventListener("pointermove", handlePointerMove);
+        timelineBar.addEventListener("pointerup", handlePointerUp);
+        timelineBar.addEventListener("pointercancel", handlePointerUp);
 
-        // Touch event fallbacks for touchscreens where pointer events might be passive
-        timelineBar.addEventListener('touchstart', (e) => {
+        timelineBar.addEventListener("touchstart", (e) => {
           e.stopPropagation();
           if (e.touches && e.touches.length > 0) {
             handlePointerDown({
               clientX: e.touches[0].clientX,
               stopPropagation: () => e.stopPropagation(),
-              preventDefault: () => { if (e.cancelable) e.preventDefault(); }
+              preventDefault: () => { if (e.cancelable) e.preventDefault(); },
             });
           }
         }, { passive: false });
 
-        timelineBar.addEventListener('touchmove', (e) => {
+        timelineBar.addEventListener("touchmove", (e) => {
           e.stopPropagation();
           if (e.cancelable) e.preventDefault();
           if (isDragging && e.touches && e.touches.length > 0) {
@@ -1013,7 +1453,7 @@ class ReolinkHaSekurityCard extends HTMLElement {
           }
         }, { passive: false });
 
-        timelineBar.addEventListener('touchend', (e) => {
+        timelineBar.addEventListener("touchend", (e) => {
           e.stopPropagation();
           if (isDragging) {
             isDragging = false;
@@ -1022,38 +1462,31 @@ class ReolinkHaSekurityCard extends HTMLElement {
         });
       }
 
-      // Smart seek: start from when the interesting detection occurred
-      // Priority: type_upgraded_at > lookback > beginning
       const smartSeek = () => {
-        let seekOffset = 0; // seconds from recording start
+        let seekOffset = 0;
 
         if (metadata.type_upgraded_at && metadata.started_at) {
-          // Event was upgraded (e.g., motion→person).
-          // Seek to when the upgrade happened.
           const startedMs = new Date(metadata.started_at).getTime();
           const upgradedMs = new Date(metadata.type_upgraded_at).getTime();
           seekOffset = Math.max(0, (upgradedMs - startedMs) / 1000);
-          // Back up 2 seconds so user sees the person appearing
           seekOffset = Math.max(0, seekOffset - 2);
         } else if (metadata.lookback && metadata.lookback > 0) {
-          // No upgrade, but has lookback pre-roll — skip past it
           seekOffset = metadata.lookback;
         }
 
         if (seekOffset <= 0) return;
 
         if (stream_url) {
-          player.addEventListener('loadeddata', function seekOnLoad() {
+          player.addEventListener("loadeddata", function seekOnLoad() {
             if (player.currentTime < 1) {
               const skipTo = Math.min(seekOffset, (player.duration || totalDuration) - 1);
               if (skipTo > 0) player.currentTime = skipTo;
             }
-            player.removeEventListener('loadeddata', seekOnLoad);
+            player.removeEventListener("loadeddata", seekOnLoad);
           });
           return;
         }
 
-        // Find which segment this offset falls into
         let targetSeg = 0;
         if (segments && segments.length > 0) {
           for (let i = segments.length - 1; i >= 0; i--) {
@@ -1067,23 +1500,21 @@ class ReolinkHaSekurityCard extends HTMLElement {
         const segLocalTime = seekOffset - (segStartTimes[targetSeg] || 0);
 
         if (targetSeg === 0) {
-          // Same first segment — just seek within it
-          player.addEventListener('loadeddata', function seekOnLoad() {
+          player.addEventListener("loadeddata", function seekOnLoad() {
             if (player.currentTime < 1) {
               const skipTo = Math.min(segLocalTime, player.duration - 1);
               if (skipTo > 0) player.currentTime = skipTo;
             }
-            player.removeEventListener('loadeddata', seekOnLoad);
+            player.removeEventListener("loadeddata", seekOnLoad);
           });
         } else {
-          // Different segment — switch to it and seek
           currentSeg = targetSeg;
           player.src = segments[currentSeg].url;
-          player.addEventListener('loadeddata', function seekOnLoad() {
+          player.addEventListener("loadeddata", function seekOnLoad() {
             const skipTo = Math.min(segLocalTime, player.duration - 1);
             if (skipTo > 0) player.currentTime = skipTo;
             player.play().catch(() => {});
-            player.removeEventListener('loadeddata', seekOnLoad);
+            player.removeEventListener("loadeddata", seekOnLoad);
           });
           preloadNext();
         }
