@@ -8,8 +8,10 @@ retention cleanups.
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -299,12 +301,11 @@ class EventDatabase:
     def migrate_from_nas_indexes(
         self, media_path: str, camera_names: list[str], force: bool = False
     ) -> int:
-        """Import existing events from NAS events.json and metadata.json via INSERT OR IGNORE.
+        """Import existing events from NAS events.json and unindexed metadata.json folders.
 
-        Tracks migration per camera in the `meta` table. If a camera's NAS directory
-        does not exist yet (e.g., NAS unmounted at HA boot), skips marking that camera
-        migrated so it retries automatically once the NAS mounts. Never overwrites or
-        deletes existing SQLite rows.
+        Pass 1 imports <camera>/events.json (fast, 1 read per camera) and uses a single
+        os.scandir(camera_dir) to determine media_missing in O(1) without per-event stat().
+        Pass 2 only reads metadata.json for directories not already in events.json/SQLite.
         """
         imported = 0
         sql = """
@@ -315,100 +316,139 @@ class EventDatabase:
             type_upgraded_at, lookback, error
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
-        with self._lock:
-            conn = self._get_conn()
-            for camera_name in camera_names:
-                meta_key = f"migrated:{camera_name}"
-                if not force and self.get_meta(meta_key) == "1":
-                    continue
 
-                camera_dir = get_camera_dir(media_path, camera_name)
-                if not camera_dir.exists() or not camera_dir.is_dir():
+        def _insert_rows(conn: sqlite3.Connection, camera_name: str, rows: list[dict[str, Any]], existing_dirs: set[str]) -> int:
+            added = 0
+            for ev in rows:
+                eid = ev["event_id"]
+                media_missing = 0 if eid in existing_dirs else 1
+                seg_count = ev.get("segment_count")
+                if seg_count is None:
+                    seg_count = len(ev.get("segments") or [])
+                cur = conn.execute(
+                    sql,
+                    (
+                        eid,
+                        ev.get("camera", camera_name),
+                        ev.get("camera_entity"),
+                        ev.get("trigger_entity"),
+                        ev.get("event_type", "motion"),
+                        ev.get("started_at", ""),
+                        ev.get("ended_at"),
+                        ev.get("status", "complete"),
+                        ev.get("snapshot"),
+                        ev.get("thumbnail"),
+                        int(seg_count),
+                        1 if ev.get("alarm_active") else 0,
+                        media_missing,
+                        ev.get("type_upgraded_at"),
+                        int(ev.get("lookback") or 0),
+                        ev.get("error"),
+                    ),
+                )
+                if cur.rowcount > 0:
+                    added += 1
+            return added
+
+        for camera_name in camera_names:
+            meta_key = f"migrated:{camera_name}"
+            if not force and self.get_meta(meta_key) == "1":
+                continue
+
+            camera_dir = get_camera_dir(media_path, camera_name)
+            if not camera_dir.exists() or not camera_dir.is_dir():
+                _LOGGER.debug(
+                    "[SEKURITY] Camera dir %s unavailable — deferring migration for %s",
+                    camera_dir,
+                    camera_name,
+                )
+                continue
+
+            t0 = time.monotonic()
+            cam_imported = 0
+
+            # Single scandir pass to collect all event folders on NAS
+            existing_dirs: set[str] = set()
+            try:
+                with os.scandir(camera_dir) as it:
+                    for entry in it:
+                        if entry.is_dir():
+                            existing_dirs.add(entry.name)
+            except OSError as exc:
+                _LOGGER.warning(
+                    "[SEKURITY] Error scanning camera dir %s during migration: %s",
+                    camera_dir,
+                    exc,
+                )
+                continue
+
+            with self._lock:
+                conn = self._get_conn()
+                already_in_db = {
+                    str(r["event_id"])
+                    for r in conn.execute(
+                        "SELECT event_id FROM events WHERE camera = ?", (camera_name,)
+                    ).fetchall()
+                }
+
+            # Pass 1 (fast): load events.json (1 file per camera) and commit immediately
+            indexed_rows: list[dict[str, Any]] = []
+            indexed_ids: set[str] = set()
+            try:
+                entries = load_events_index(media_path, camera_name)
+                if isinstance(entries, list):
+                    for ev in entries:
+                        if isinstance(ev, dict) and ev.get("event_id"):
+                            eid = ev["event_id"]
+                            indexed_ids.add(eid)
+                            if eid not in already_in_db:
+                                indexed_rows.append(ev)
+            except Exception as exc:
+                _LOGGER.warning(
+                    "[SEKURITY] Error reading events.json during migration for %s: %s",
+                    camera_name,
+                    exc,
+                )
+
+            if indexed_rows:
+                with self._lock:
+                    conn = self._get_conn()
+                    cam_imported += _insert_rows(conn, camera_name, indexed_rows, existing_dirs)
+                    conn.commit()
+
+            # Pass 2 (unindexed folders only): read metadata.json only for folders not yet seen
+            seen_ids = already_in_db | indexed_ids
+            unindexed_dirs = sorted(existing_dirs - seen_ids)
+            unindexed_rows: list[dict[str, Any]] = []
+            for dir_name in unindexed_dirs:
+                try:
+                    meta = load_event_metadata(media_path, camera_name, dir_name)
+                except Exception as exc:
                     _LOGGER.debug(
-                        "[SEKURITY] Camera dir %s unavailable — deferring migration for %s",
-                        camera_dir,
+                        "[SEKURITY] Skipping corrupt metadata in %s/%s: %s",
                         camera_name,
+                        dir_name,
+                        exc,
                     )
                     continue
+                if isinstance(meta, dict) and meta.get("event_id"):
+                    unindexed_rows.append(meta)
 
-                merged_by_id: dict[str, dict[str, Any]] = {}
-
-                # 1. Load events.json index
-                try:
-                    entries = load_events_index(media_path, camera_name)
-                    if isinstance(entries, list):
-                        for ev in entries:
-                            if isinstance(ev, dict) and ev.get("event_id"):
-                                merged_by_id[ev["event_id"]] = dict(ev)
-                except Exception as exc:
-                    _LOGGER.warning(
-                        "[SEKURITY] Error reading events.json during migration for %s: %s",
-                        camera_name,
-                        exc,
-                    )
-
-                # 2. Scan camera directory for metadata.json (enriches summaries & catches >500 items)
-                try:
-                    for child in camera_dir.iterdir():
-                        if not child.is_dir():
-                            continue
-                        try:
-                            meta = load_event_metadata(media_path, camera_name, child.name)
-                        except Exception as exc:
-                            _LOGGER.debug(
-                                "[SEKURITY] Skipping corrupt metadata in %s: %s", child, exc
-                            )
-                            continue
-                        if isinstance(meta, dict) and meta.get("event_id"):
-                            eid = meta["event_id"]
-                            existing = merged_by_id.get(eid, {})
-                            merged_by_id[eid] = {**existing, **meta}
-                except Exception as exc:
-                    _LOGGER.warning(
-                        "[SEKURITY] Error scanning camera dir %s during migration: %s",
-                        camera_dir,
-                        exc,
-                    )
-
-                # 3. Insert all discovered events without overwriting existing DB rows
-                for eid, ev in merged_by_id.items():
-                    event_dir = get_event_dir(media_path, camera_name, eid)
-                    media_missing = 0 if event_dir.exists() else 1
-
-                    seg_count = ev.get("segment_count")
-                    if seg_count is None:
-                        seg_count = len(ev.get("segments") or [])
-
-                    cur = conn.execute(
-                        sql,
-                        (
-                            eid,
-                            ev.get("camera", camera_name),
-                            ev.get("camera_entity"),
-                            ev.get("trigger_entity"),
-                            ev.get("event_type", "motion"),
-                            ev.get("started_at", ""),
-                            ev.get("ended_at"),
-                            ev.get("status", "complete"),
-                            ev.get("snapshot"),
-                            ev.get("thumbnail"),
-                            int(seg_count),
-                            1 if ev.get("alarm_active") else 0,
-                            media_missing,
-                            ev.get("type_upgraded_at"),
-                            int(ev.get("lookback") or 0),
-                            ev.get("error"),
-                        ),
-                    )
-                    if cur.rowcount > 0:
-                        imported += 1
-
+            with self._lock:
+                conn = self._get_conn()
+                if unindexed_rows:
+                    cam_imported += _insert_rows(conn, camera_name, unindexed_rows, existing_dirs)
                 self.set_meta(meta_key, "1")
+                conn.commit()
 
-            conn.commit()
+            imported += cam_imported
+            _LOGGER.warning(
+                "[SEKURITY] Migrated camera %s: %d events (%.1fs)",
+                camera_name,
+                cam_imported,
+                time.monotonic() - t0,
+            )
 
-        if imported:
-            _LOGGER.info("[SEKURITY] Migrated %d events from NAS into SQLite", imported)
         return imported
 
     def close(self) -> None:

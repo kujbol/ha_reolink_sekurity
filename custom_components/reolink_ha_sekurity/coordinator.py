@@ -94,6 +94,8 @@ class ReolinkHaSekurityCoordinator:
         self._debounce_handles: dict[str, asyncio.TimerHandle] = {}  # sensor_entity → timer
         self._listeners: list[callback] = []
         self._snooze_until: datetime | None = None
+        self._migration_running: bool = False
+        self._migration_task: asyncio.Task | None = None
         self.nas_mounted: bool = False
         self.storage_stats: dict[str, Any] = {}
 
@@ -156,10 +158,43 @@ class ReolinkHaSekurityCoordinator:
             )
         )
 
-    def _init_and_migrate_db(self) -> None:
-        """Initialize SQLite DB and import existing NAS events.json entries."""
-        self.event_db.init_db()
-        self.event_db.migrate_from_nas_indexes(self.media_path, list(self.cameras.keys()))
+    @callback
+    def _schedule_background_migration(self) -> None:
+        """Schedule NAS -> SQLite migration as a non-blocking background task."""
+        if self._migration_running:
+            return
+        if self._migration_task is not None and not self._migration_task.done():
+            return
+        if not self.event_db.has_pending_migrations(list(self.cameras.keys())):
+            return
+        self._migration_task = self.hass.async_create_background_task(
+            self._async_run_migration(),
+            name="sekurity_nas_migration",
+        )
+
+    async def _async_run_migration(self) -> None:
+        """Run NAS -> SQLite migration in the executor without blocking HA startup."""
+        if self._migration_running:
+            return
+        camera_names = list(self.cameras.keys())
+        if not self.event_db.has_pending_migrations(camera_names):
+            return
+        self._migration_running = True
+        try:
+            imported = await self.hass.async_add_executor_job(
+                self.event_db.migrate_from_nas_indexes,
+                self.media_path,
+                camera_names,
+            )
+            if imported > 0:
+                await self.hass.async_add_executor_job(self._refresh_storage_stats)
+                self.fire_event_updated("", "migrated", "")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception("[SEKURITY] Background NAS migration failed")
+        finally:
+            self._migration_running = False
 
     def _refresh_storage_stats(self) -> None:
         """Check NAS mount state and disk usage (runs in executor)."""
@@ -185,9 +220,6 @@ class ReolinkHaSekurityCoordinator:
         except Exception as exc:
             _LOGGER.debug("[SEKURITY] Could not refresh storage stats: %s", exc)
         try:
-            camera_names = list(self.cameras.keys())
-            if self.event_db.has_pending_migrations(camera_names):
-                self.event_db.migrate_from_nas_indexes(self.media_path, camera_names)
             db_count = self.event_db.get_total_count()
             self.storage_stats["db_events_count"] = db_count
         except Exception:
@@ -227,8 +259,8 @@ class ReolinkHaSekurityCoordinator:
         _LOGGER.warning("[SEKURITY] Setting up Reolink HA Sekurity")
         _LOGGER.warning("[SEKURITY] Config cameras: %s", list(self.cameras.keys()))
 
-        # 1. Initialize local SQLite index and import existing NAS indexes
-        await self.hass.async_add_executor_job(self._init_and_migrate_db)
+        # 1. Initialize local SQLite index (fast, never blocks startup on NAS I/O)
+        await self.hass.async_add_executor_job(self.event_db.init_db)
 
         # 2. Forward to switch, sensor, and binary_sensor platforms
         await self.hass.config_entries.async_forward_entry_setups(
@@ -297,7 +329,20 @@ class ReolinkHaSekurityCoordinator:
         )
         _LOGGER.info("[SEKURITY] Stuck-recorder health check scheduled (every 5 min)")
 
-        # 7. Start StreamKeeper — keeps RTSP streams alive 24/7
+        from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+        from homeassistant.core import CoreState
+
+        # 7. Schedule non-blocking NAS -> SQLite migration after HA finishes booting
+        if self.hass.state == CoreState.running:
+            self._schedule_background_migration()
+        else:
+            unsub_mig = self.hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STARTED, lambda *_: self._schedule_background_migration()
+            )
+            if callable(unsub_mig):
+                self._unsub_listeners.append(unsub_mig)
+
+        # 8. Start StreamKeeper — keeps RTSP streams alive 24/7
         camera_entities = [
             cam_cfg[CONF_CAMERA_ENTITY]
             for cam_cfg in self.cameras.values()
@@ -308,9 +353,6 @@ class ReolinkHaSekurityCoordinator:
             # Delay stream start slightly to let camera entities finish loading
             async def _start_streams(*_args):
                 await self._stream_keeper.async_start(camera_entities)
-
-            from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-            from homeassistant.core import CoreState
 
             if self.hass.state == CoreState.running:
                 self.hass.async_create_task(_start_streams())
@@ -684,9 +726,12 @@ class ReolinkHaSekurityCoordinator:
             )
 
     async def _periodic_health_check(self, now=None) -> None:
-        """Periodically check for stuck recorders and refresh NAS storage stats."""
+        """Periodically check for stuck recorders, refresh stats, and retry pending migration."""
         await self.hass.async_add_executor_job(self._refresh_storage_stats)
         self._notify_listeners()
+
+        if self.event_db.has_pending_migrations(list(self.cameras.keys())) and not self._migration_running:
+            self._schedule_background_migration()
 
         if not self.active_events:
             return
@@ -733,6 +778,12 @@ class ReolinkHaSekurityCoordinator:
             "[SEKURITY] Tearing down: %d active events, %d listeners",
             len(self.active_events), len(self._unsub_listeners),
         )
+
+        # Cancel background migration if still running
+        if self._migration_task and not self._migration_task.done():
+            self._migration_task.cancel()
+        self._migration_task = None
+        self._migration_running = False
 
         # Cancel periodic health check
         if self._cancel_health_check:
