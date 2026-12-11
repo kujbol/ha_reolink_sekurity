@@ -147,3 +147,67 @@ def ensure_event_dir(media_path: str, camera_name: str, event_id: str) -> Path:
     event_dir = get_event_dir(media_path, camera_name, event_id)
     _ensure_dir(event_dir)
     return event_dir
+
+
+def cleanup_old_recordings(
+    media_path: str, event_db, min_free_gb: float, max_deletes: int = 100
+) -> int:
+    """Delete oldest unpinned NAS recording folders until free space >= min_free_gb.
+
+    Preserves SQLite index rows by marking deleted events as media_missing=True.
+    Raises MediaPathUnavailable if the NAS mount/path cannot be inspected or has no
+    eligible events to free space, and lets OSError from rmtree propagate.
+    """
+    if min_free_gb <= 0 or event_db is None:
+        return 0
+
+    mount_name = media_path.split("/")[0]
+    mount_point = Path("/media") / mount_name
+    if not is_nas_mounted(mount_point):
+        raise MediaPathUnavailable(f"'{mount_point}' is not mounted")
+
+    base_path = get_media_base_path(media_path)
+    if not base_path.exists():
+        raise MediaPathUnavailable(f"path '{base_path}' does not exist")
+
+    target_free_bytes = int(min_free_gb * (1024 ** 3))
+    try:
+        current_free = shutil.disk_usage(base_path).free
+    except OSError as exc:
+        raise MediaPathUnavailable(
+            f"failed checking disk usage on '{base_path}': {exc}"
+        ) from exc
+
+    if current_free >= target_free_bytes:
+        return 0
+
+    candidates = event_db.get_oldest_unpinned_events(limit=max_deletes)
+    if not candidates:
+        raise MediaPathUnavailable(
+            f"free space is {current_free / (1024 ** 3):.2f} GB (< {min_free_gb:.1f} GB target), "
+            "but no unpinned events are eligible for cleanup"
+        )
+
+    base_resolved = base_path.resolve()
+    cleaned = 0
+
+    for ev in candidates:
+        if shutil.disk_usage(base_path).free >= target_free_bytes:
+            break
+
+        camera_name = ev.get("camera", "")
+        event_id = ev.get("event_id", "")
+        if not camera_name or not event_id:
+            continue
+
+        event_dir = get_event_dir(media_path, camera_name, event_id)
+        if not event_dir.resolve().is_relative_to(base_resolved):
+            continue
+
+        if event_dir.exists():
+            shutil.rmtree(event_dir)
+
+        event_db.mark_media_missing(event_id, True)
+        cleaned += 1
+
+    return cleaned

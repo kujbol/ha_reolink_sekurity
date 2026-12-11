@@ -44,6 +44,7 @@ from .const import (
     CONF_NOTIFY_TARGETS,
     CONF_POST_ROLL,
     CONF_RECORD_SENSORS,
+    CONF_RETENTION_MIN_FREE_GB,
     CONF_SENSOR_DEBOUNCE,
     CONF_TRIGGER_SENSORS,
     DB_FILENAME,
@@ -55,6 +56,7 @@ from .const import (
     DEFAULT_NIGHT_END,
     DEFAULT_NIGHT_START,
     DEFAULT_POST_ROLL,
+    DEFAULT_RETENTION_MIN_FREE_GB,
     DEFAULT_SENSOR_DEBOUNCE,
     DEFAULT_SNOOZE_MINUTES,
     EVENT_UPDATED,
@@ -67,6 +69,7 @@ from .notifications import send_error_notification, send_event_notification
 from .recorder import EventRecorder
 from .storage import (
     MediaPathUnavailable,
+    cleanup_old_recordings,
     ensure_camera_dirs,
     get_media_base_path,
     is_nas_mounted,
@@ -208,6 +211,18 @@ class ReolinkHaSekurityCoordinator:
 
             target_path = get_media_base_path(self.media_path)
             if target_path.exists():
+                if mounted:
+                    try:
+                        cleaned = cleanup_old_recordings(
+                            self.media_path, self.event_db, self.retention_min_free_gb
+                        )
+                        if cleaned > 0:
+                            _LOGGER.warning(
+                                "[SEKURITY] NAS auto-cleanup removed %d oldest unpinned event(s)",
+                                cleaned,
+                            )
+                    except Exception as exc:
+                        _LOGGER.error("[SEKURITY] NAS auto-cleanup failed: %s", exc)
                 usage = shutil.disk_usage(target_path)
                 total_gb = round(usage.total / (1024 ** 3), 2)
                 used_gb = round(usage.used / (1024 ** 3), 2)
@@ -257,6 +272,10 @@ class ReolinkHaSekurityCoordinator:
     @property
     def cameras(self) -> dict[str, dict]:
         return self.config.get(CONF_CAMERAS, {})
+
+    @property
+    def retention_min_free_gb(self) -> float:
+        return float(self.config.get(CONF_RETENTION_MIN_FREE_GB, DEFAULT_RETENTION_MIN_FREE_GB))
 
     async def async_setup(self) -> None:
         """Initialize the integration."""

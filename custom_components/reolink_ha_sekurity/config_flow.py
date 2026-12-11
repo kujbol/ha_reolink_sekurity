@@ -38,6 +38,7 @@ from .const import (
     CONF_NOTIFY_TARGETS,
     CONF_ERROR_NOTIFY_TARGETS,
     CONF_POST_ROLL,
+    CONF_RETENTION_MIN_FREE_GB,
     CONF_TRIGGER_SENSORS,
     CONF_RECORD_SENSORS,
     CONF_ALARM_SENSORS,
@@ -49,6 +50,7 @@ from .const import (
     DEFAULT_NIGHT_END,
     DEFAULT_NIGHT_START,
     DEFAULT_POST_ROLL,
+    DEFAULT_RETENTION_MIN_FREE_GB,
     DOMAIN,
 )
 
@@ -175,6 +177,9 @@ class ReolinkHaSekurityConfigFlow(
                 CONF_DASHBOARD_PATH: user_input.get(
                     CONF_DASHBOARD_PATH, "/dashboard-security/security"
                 ),
+                CONF_RETENTION_MIN_FREE_GB: int(
+                    user_input.get(CONF_RETENTION_MIN_FREE_GB, DEFAULT_RETENTION_MIN_FREE_GB)
+                ),
             }
             return await self.async_step_camera()
 
@@ -222,6 +227,13 @@ class ReolinkHaSekurityConfigFlow(
                     vol.Required(
                         CONF_DASHBOARD_PATH, default="/dashboard-security/security"
                     ): TextSelector(TextSelectorConfig(type="text")),
+                    vol.Required(
+                        CONF_RETENTION_MIN_FREE_GB, default=DEFAULT_RETENTION_MIN_FREE_GB
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=0, max=500, step=5, mode=NumberSelectorMode.BOX, unit_of_measurement="GB"
+                        )
+                    ),
                 }
             ),
             errors=errors,
@@ -442,6 +454,12 @@ class ReolinkHaSekurityOptionsFlow(config_entries.OptionsFlow):
                 CONF_DASHBOARD_PATH,
                 current.get(CONF_DASHBOARD_PATH, "/dashboard-security/security"),
             )
+            new_data[CONF_RETENTION_MIN_FREE_GB] = int(
+                user_input.get(
+                    CONF_RETENTION_MIN_FREE_GB,
+                    current.get(CONF_RETENTION_MIN_FREE_GB, DEFAULT_RETENTION_MIN_FREE_GB),
+                )
+            )
             self.hass.config_entries.async_update_entry(
                 self._config_entry, data=new_data
             )
@@ -496,6 +514,16 @@ class ReolinkHaSekurityOptionsFlow(config_entries.OptionsFlow):
                         CONF_DASHBOARD_PATH,
                         default=current.get(CONF_DASHBOARD_PATH, "/dashboard-security/security"),
                     ): TextSelector(TextSelectorConfig(type="text")),
+                    vol.Required(
+                        CONF_RETENTION_MIN_FREE_GB,
+                        default=current.get(
+                            CONF_RETENTION_MIN_FREE_GB, DEFAULT_RETENTION_MIN_FREE_GB
+                        ),
+                    ): NumberSelector(
+                        NumberSelectorConfig(
+                            min=0, max=500, step=5, mode=NumberSelectorMode.BOX, unit_of_measurement="GB"
+                        )
+                    ),
                 }
             ),
         )
