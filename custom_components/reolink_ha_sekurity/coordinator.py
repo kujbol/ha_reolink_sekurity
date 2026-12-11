@@ -212,9 +212,12 @@ class ReolinkHaSekurityCoordinator:
             target_path = get_media_base_path(self.media_path)
             if target_path.exists():
                 if mounted:
-                    cleanup_old_recordings(
-                        self.media_path, self.event_db, self.retention_min_free_gb
-                    )
+                    try:
+                        cleanup_old_recordings(
+                            self.media_path, self.event_db, self.retention_min_free_gb
+                        )
+                    except Exception as exc:
+                        _LOGGER.error("[SEKURITY] NAS auto-cleanup failed: %s", exc)
                 usage = shutil.disk_usage(target_path)
                 total_gb = round(usage.total / (1024 ** 3), 2)
                 used_gb = round(usage.used / (1024 ** 3), 2)

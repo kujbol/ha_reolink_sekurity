@@ -257,3 +257,57 @@ def test_cleanup_old_recordings_deletes_oldest_unpinned_until_free(tmp_media_dir
     assert deleted_row is not None
     assert deleted_row["media_missing"] is True
     db.close()
+
+
+def test_cleanup_old_recordings_raises_on_unmounted_or_disk_usage_error(tmp_media_dir, tmp_path):
+    db = EventDatabase(tmp_path / "events.db")
+    db.init_db()
+
+    with patch("custom_components.reolink_ha_sekurity.storage.is_nas_mounted", return_value=False):
+        with pytest.raises(MediaPathUnavailable, match="not mounted"):
+            cleanup_old_recordings(str(tmp_media_dir), db, 20)
+
+    with patch("custom_components.reolink_ha_sekurity.storage.is_nas_mounted", return_value=True), \
+         patch("custom_components.reolink_ha_sekurity.storage.shutil.disk_usage", side_effect=OSError("I/O error")):
+        with pytest.raises(MediaPathUnavailable, match="disk usage"):
+            cleanup_old_recordings(str(tmp_media_dir), db, 20)
+    db.close()
+
+
+def test_cleanup_old_recordings_logs_and_skips_mark_missing_on_rmtree_error(tmp_media_dir, tmp_path, caplog):
+    db = EventDatabase(tmp_path / "events.db")
+    db.init_db()
+    db.upsert_event({
+        "event_id": "20261202_090000_front_door",
+        "camera": "front_door",
+        "event_type": "motion",
+        "started_at": "2026-12-02T09:00:00+00:00",
+        "status": "complete",
+        "segments": [],
+    })
+    ev_dir = tmp_media_dir / "front_door" / "20261202_090000_front_door"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+
+    low = MagicMock(total=500 * 1024**3, used=495 * 1024**3, free=5 * 1024**3)
+    with patch("custom_components.reolink_ha_sekurity.storage.is_nas_mounted", return_value=True), \
+         patch("custom_components.reolink_ha_sekurity.storage.shutil.disk_usage", return_value=low), \
+         patch("custom_components.reolink_ha_sekurity.storage.shutil.rmtree", side_effect=PermissionError("read-only")):
+        cleaned = cleanup_old_recordings(str(tmp_media_dir), db, 20)
+
+    assert cleaned == 0
+    assert db.get_event("20261202_090000_front_door")["media_missing"] is False
+    assert "failed to delete" in caplog.text
+    db.close()
+
+
+def test_cleanup_old_recordings_warns_when_no_eligible_candidates(tmp_media_dir, tmp_path, caplog):
+    db = EventDatabase(tmp_path / "events.db")
+    db.init_db()
+    low = MagicMock(total=500 * 1024**3, used=495 * 1024**3, free=5 * 1024**3)
+    with patch("custom_components.reolink_ha_sekurity.storage.is_nas_mounted", return_value=True), \
+         patch("custom_components.reolink_ha_sekurity.storage.shutil.disk_usage", return_value=low):
+        cleaned = cleanup_old_recordings(str(tmp_media_dir), db, 20)
+
+    assert cleaned == 0
+    assert "no unpinned events are eligible for cleanup" in caplog.text
+    db.close()
