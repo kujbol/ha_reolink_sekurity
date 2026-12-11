@@ -11,6 +11,7 @@ Recovers streams reactively when cameras go unavailable/available.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from datetime import timedelta
 
@@ -102,7 +103,9 @@ class StreamKeeper:
                 return False
 
             stream.keepalive = True
-            stream.start()
+            start_res = stream.start()
+            if inspect.isawaitable(start_res):
+                await start_res
             self._stream_failures[entity_id] = 0
             _LOGGER.warning(
                 "[SEKURITY] Stream ACTIVATED for %s "

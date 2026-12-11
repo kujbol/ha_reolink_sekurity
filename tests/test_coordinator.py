@@ -14,7 +14,11 @@ from custom_components.reolink_ha_sekurity.const import (
     NIGHT_ALARM_ENTITY,
 )
 from custom_components.reolink_ha_sekurity.coordinator import ReolinkHaSekurityCoordinator
-from custom_components.reolink_ha_sekurity.storage import MediaPathUnavailable
+from custom_components.reolink_ha_sekurity.storage import (
+    MediaPathUnavailable,
+    verify_media_path,
+)
+from custom_components.reolink_ha_sekurity.stream_keeper import StreamKeeper
 
 
 def test_coordinator_properties(mock_hass, mock_config_entry):
@@ -101,3 +105,52 @@ def test_coordinator_fire_event_updated(mock_hass, mock_config_entry):
         EVENT_UPDATED,
         {"event_id": "evt1", "action": "started", "camera": "front_door"},
     )
+
+
+@pytest.mark.asyncio
+async def test_coordinator_error_notification_throttled_on_disk_full(mock_hass, mock_config_entry):
+    coord = ReolinkHaSekurityCoordinator(mock_hass, mock_config_entry)
+    coord.cameras["front_door"]["sensor_debounce"] = 0
+    coord._sensor_to_camera["binary_sensor.front_door_person"] = "front_door"
+
+    event_mock = MagicMock()
+    event_mock.data = {
+        "entity_id": "binary_sensor.front_door_person",
+        "new_state": MagicMock(state="on"),
+        "old_state": MagicMock(state="off"),
+    }
+
+    fake_rec = MagicMock()
+    fake_rec.event_id = "evt_full"
+    fake_rec.run = AsyncMock(side_effect=MediaPathUnavailable("No space left on device"))
+
+    with patch("custom_components.reolink_ha_sekurity.coordinator.verify_media_path", side_effect=MediaPathUnavailable("NAS storage is full")), \
+         patch("custom_components.reolink_ha_sekurity.coordinator.send_error_notification", new_callable=AsyncMock) as mock_send_err:
+        for _ in range(10):
+            await coord._on_sensor_change(event_mock)
+        await coord._run_and_cleanup("front_door", fake_rec)
+        assert mock_send_err.call_count == 1
+
+
+def test_verify_media_path_raises_when_disk_full(tmp_media_dir):
+    fake_usage = MagicMock(total=500 * 1024**3, used=500 * 1024**3, free=10 * 1024**2)
+    with patch("custom_components.reolink_ha_sekurity.storage.is_nas_mounted", return_value=True), \
+         patch("custom_components.reolink_ha_sekurity.storage.shutil.disk_usage", return_value=fake_usage):
+        with pytest.raises(MediaPathUnavailable, match="full"):
+            verify_media_path(str(tmp_media_dir))
+
+
+@pytest.mark.asyncio
+async def test_stream_keeper_awaits_async_stream_start(mock_hass):
+    keeper = StreamKeeper(mock_hass)
+    stream = MagicMock()
+    stream.start = AsyncMock(return_value=None)
+    camera = MagicMock()
+    camera.async_create_stream = AsyncMock(return_value=stream)
+    cam_comp = MagicMock()
+    cam_comp.get_entity = MagicMock(return_value=camera)
+    mock_hass.data["camera"] = cam_comp
+
+    ok = await keeper._activate_stream("camera.front_door")
+    assert ok is True
+    assert stream.start.await_count == 1

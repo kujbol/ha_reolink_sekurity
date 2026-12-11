@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
 
 from .const import EVENTS_INDEX_FILE, EVENT_METADATA_FILE
 
 _LOGGER = logging.getLogger(__name__)
+
+MIN_FREE_SPACE_BYTES = 100 * 1024 * 1024  # 100 MB minimum free space on NAS
 
 
 class MediaPathUnavailable(Exception):
@@ -104,6 +107,21 @@ def verify_media_path(media_path: str) -> None:
 
     base_path = get_media_base_path(media_path)
     _ensure_dir(base_path)
+
+    try:
+        usage = shutil.disk_usage(base_path)
+        if usage.free < MIN_FREE_SPACE_BYTES:
+            free_mb = usage.free // (1024 * 1024)
+            raise MediaPathUnavailable(
+                f"NAS storage is full ({free_mb} MB free). "
+                f"Free up space on the NAS to resume recordings."
+            )
+    except MediaPathUnavailable:
+        raise
+    except OSError as exc:
+        raise MediaPathUnavailable(
+            f"Failed to check free space on '{base_path}': {exc}"
+        ) from exc
 
 
 def get_camera_dir(media_path: str, camera_name: str) -> Path:

@@ -90,6 +90,8 @@ class ReolinkHaSekurityCoordinator:
         self._stream_keeper: StreamKeeper | None = None
         self._sensor_to_camera: dict[str, str] = {}  # sensor_entity → camera_name
         self._nas_error_notified: bool = False  # Prevents notification spam when NAS is down
+        self._last_error_notify_at: datetime | None = None
+        self.ERROR_NOTIFY_COOLDOWN_SECONDS = 1800  # 30 minutes minimum between error notifications
         self._cancel_health_check: callback | None = None  # Periodic stuck-recorder check
         self._debounce_handles: dict[str, asyncio.TimerHandle] = {}  # sensor_entity → timer
         self._listeners: list[callback] = []
@@ -217,6 +219,8 @@ class ReolinkHaSekurityCoordinator:
                     "free_gb": free_gb,
                     "used_percent": used_pct,
                 }
+                if mounted and free_gb >= 0.5:
+                    self._nas_error_notified = False
         except Exception as exc:
             _LOGGER.debug("[SEKURITY] Could not refresh storage stats: %s", exc)
         try:
@@ -560,7 +564,7 @@ class ReolinkHaSekurityCoordinator:
                             )
                 return
 
-        # Verify NAS is available before starting a new recording
+        # Verify NAS is available (and has free space) before starting a new recording
         try:
             await self.hass.async_add_executor_job(
                 verify_media_path, self.media_path
@@ -571,19 +575,11 @@ class ReolinkHaSekurityCoordinator:
                 camera_name,
                 exc,
             )
-            if not self._nas_error_notified and self.error_notify_targets:
-                self._nas_error_notified = True
-                await send_error_notification(
-                    self.hass,
-                    self.error_notify_targets,
-                    camera_name,
-                    "NAS media storage is unavailable. Recordings are NOT being saved. "
-                    "Check Settings → System → Storage.",
-                )
+            await self._send_throttled_error_notification(
+                camera_name,
+                f"NAS media storage is unavailable: {exc}",
+            )
             return
-
-        # NAS is reachable — clear the error flag
-        self._nas_error_notified = False
 
         # Ensure camera stream is warm before recording
         if self._stream_keeper:
@@ -682,39 +678,57 @@ class ReolinkHaSekurityCoordinator:
                     "All sensors off for %s — post-roll started", camera_name
                 )
 
+    async def _send_throttled_error_notification(
+        self, camera_name: str, message: str
+    ) -> None:
+        """Send an error notification at most once per outage / cooldown window."""
+        if not self.error_notify_targets or self._nas_error_notified:
+            return
+        now = datetime.now(timezone.utc)
+        if self._last_error_notify_at is not None:
+            elapsed = (now - self._last_error_notify_at).total_seconds()
+            if elapsed < self.ERROR_NOTIFY_COOLDOWN_SECONDS:
+                _LOGGER.debug(
+                    "[SEKURITY] Suppressing error notification for %s (cooldown %.0fs remaining)",
+                    camera_name,
+                    self.ERROR_NOTIFY_COOLDOWN_SECONDS - elapsed,
+                )
+                return
+        self._nas_error_notified = True
+        self._last_error_notify_at = now
+        await send_error_notification(
+            self.hass,
+            self.error_notify_targets,
+            camera_name,
+            message,
+        )
+
     async def _run_and_cleanup(
         self, camera_name: str, recorder: EventRecorder
     ) -> None:
         """Run the recorder and clean up when done."""
         try:
             await recorder.run()
+            if recorder.event_data.get("status") == "complete":
+                self._nas_error_notified = False
         except MediaPathUnavailable as exc:
             _LOGGER.error(
                 "[SEKURITY] Recording failed for %s — NAS unavailable: %s",
                 camera_name, exc,
             )
-            if not self._nas_error_notified and self.error_notify_targets:
-                self._nas_error_notified = True
-                await send_error_notification(
-                    self.hass,
-                    self.error_notify_targets,
-                    camera_name,
-                    "NAS media storage became unavailable during recording. "
-                    "Check Settings → System → Storage.",
-                )
+            await self._send_throttled_error_notification(
+                camera_name,
+                f"NAS media storage became unavailable during recording: {exc}",
+            )
         except Exception:
             _LOGGER.exception(
                 "[SEKURITY] Recording FAILED for %s (event=%s)",
                 camera_name, recorder.event_id,
             )
-            if not self._nas_error_notified and self.error_notify_targets:
-                self._nas_error_notified = True
-                await send_error_notification(
-                    self.hass,
-                    self.error_notify_targets,
-                    camera_name,
-                    f"Recording failed for camera {camera_name}",
-                )
+            await self._send_throttled_error_notification(
+                camera_name,
+                f"Recording failed for camera {camera_name}",
+            )
         finally:
             self.active_events.pop(camera_name, None)
             self._notify_listeners()
