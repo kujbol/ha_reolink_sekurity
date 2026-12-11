@@ -18,7 +18,7 @@ DB_FILENAME = f"{DOMAIN}.db"
 MAX_EVENTS_INDEX = 500  # max events kept in rolling index per camera
 DEFAULT_EVENTS_PAGE_SIZE = 25  # events shown in card by default
 CONF_RETENTION_MIN_FREE_GB = "retention_min_free_gb"
-DEFAULT_RETENTION_MIN_FREE_GB = 20  # auto-delete oldest unpinned clips below this free GB (0 = off)
+DEFAULT_RETENTION_MIN_FREE_GB = 50  # auto-delete oldest unpinned clips below this free GB (0 = off)
 
 # --- Events & Notification Actions ---
 EVENT_UPDATED = f"{DOMAIN}_event_updated"
