@@ -5,7 +5,7 @@
  * fast SQLite-backed filtering, live multi-camera grid, and segment playback.
  */
 
-const CARD_VERSION = "0.3.2";
+const CARD_VERSION = "0.3.3";
 
 class ReolinkHaSekurityCard extends HTMLElement {
   constructor() {
