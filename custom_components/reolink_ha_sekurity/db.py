@@ -258,6 +258,21 @@ class EventDatabase:
             )
             conn.commit()
 
+    def get_oldest_unpinned_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return oldest completed/errored unpinned events still on NAS."""
+        with self._lock:
+            conn = self._get_conn()
+            rows = conn.execute(
+                """
+                SELECT event_id, camera, started_at FROM events
+                WHERE pinned = 0 AND media_missing = 0 AND status != 'in_progress'
+                ORDER BY started_at ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def delete_event(self, event_id: str) -> bool:
         """Delete an event from the SQLite index. Returns True if a row was removed."""
         with self._lock:

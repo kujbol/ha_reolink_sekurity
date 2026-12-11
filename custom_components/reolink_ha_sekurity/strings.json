@@ -12,7 +12,8 @@
           "night_end": "Night alarm end time",
           "light_entities": "Outside light entities",
           "light_timeout": "Light auto-off timeout",
-          "dashboard_path": "Dashboard deep-link path"
+          "dashboard_path": "Dashboard deep-link path",
+          "retention_min_free_gb": "NAS auto-cleanup minimum free space (0 = off)"
         },
         "data_description": {
           "notify_targets": "e.g. notify.mobile_app_phone1,notify.mobile_app_phone2",
@@ -73,7 +74,8 @@
           "night_end": "Night alarm end time",
           "light_entities": "Outside light entities",
           "light_timeout": "Light auto-off timeout",
-          "dashboard_path": "Dashboard deep-link path"
+          "dashboard_path": "Dashboard deep-link path",
+          "retention_min_free_gb": "NAS auto-cleanup minimum free space (0 = off)"
         }
       },
       "add_camera": {

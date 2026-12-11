@@ -14,8 +14,10 @@ from custom_components.reolink_ha_sekurity.const import (
     NIGHT_ALARM_ENTITY,
 )
 from custom_components.reolink_ha_sekurity.coordinator import ReolinkHaSekurityCoordinator
+from custom_components.reolink_ha_sekurity.db import EventDatabase
 from custom_components.reolink_ha_sekurity.storage import (
     MediaPathUnavailable,
+    cleanup_old_recordings,
     verify_media_path,
 )
 from custom_components.reolink_ha_sekurity.stream_keeper import StreamKeeper
@@ -154,3 +156,104 @@ async def test_stream_keeper_awaits_async_stream_start(mock_hass):
     ok = await keeper._activate_stream("camera.front_door")
     assert ok is True
     assert stream.start.await_count == 1
+
+
+def test_cleanup_old_recordings_skips_when_disabled_or_plenty_free(tmp_media_dir, tmp_path):
+    db = EventDatabase(tmp_path / "events.db")
+    db.init_db()
+    db.upsert_event({
+        "event_id": "20261201_100000_front_door",
+        "camera": "front_door",
+        "event_type": "person",
+        "started_at": "2026-12-01T10:00:00+00:00",
+        "status": "complete",
+        "segments": [],
+    })
+    ev_dir = tmp_media_dir / "front_door" / "20261201_100000_front_door"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+
+    # Disabled (min_free_gb=0)
+    assert cleanup_old_recordings(str(tmp_media_dir), db, 0) == 0
+    assert ev_dir.exists()
+
+    # Sufficient free space (50 GB > 20 GB)
+    plenty = MagicMock(total=500 * 1024**3, used=450 * 1024**3, free=50 * 1024**3)
+    with patch("custom_components.reolink_ha_sekurity.storage.is_nas_mounted", return_value=True), \
+         patch("custom_components.reolink_ha_sekurity.storage.shutil.disk_usage", return_value=plenty):
+        assert cleanup_old_recordings(str(tmp_media_dir), db, 20) == 0
+        assert ev_dir.exists()
+    db.close()
+
+
+def test_cleanup_old_recordings_deletes_oldest_unpinned_until_free(tmp_media_dir, tmp_path):
+    db = EventDatabase(tmp_path / "events.db")
+    db.init_db()
+
+    # Oldest pinned (must be preserved)
+    db.upsert_event({
+        "event_id": "20261201_080000_front_door",
+        "camera": "front_door",
+        "event_type": "person",
+        "started_at": "2026-12-01T08:00:00+00:00",
+        "status": "complete",
+        "segments": [],
+    })
+    db.set_pinned("20261201_080000_front_door", True)
+
+    # Oldest unpinned (should be deleted)
+    db.upsert_event({
+        "event_id": "20261202_090000_front_door",
+        "camera": "front_door",
+        "event_type": "motion",
+        "started_at": "2026-12-02T09:00:00+00:00",
+        "status": "complete",
+        "segments": [],
+    })
+
+    # Newer unpinned (should remain once target free space is reached)
+    db.upsert_event({
+        "event_id": "20261203_100000_front_door",
+        "camera": "front_door",
+        "event_type": "vehicle",
+        "started_at": "2026-12-03T10:00:00+00:00",
+        "status": "complete",
+        "segments": [],
+    })
+
+    # In-progress event (must never be deleted)
+    db.upsert_event({
+        "event_id": "20261201_070000_front_door",
+        "camera": "front_door",
+        "event_type": "motion",
+        "started_at": "2026-12-01T07:00:00+00:00",
+        "status": "in_progress",
+        "segments": [],
+    })
+
+    for eid in (
+        "20261201_080000_front_door",
+        "20261202_090000_front_door",
+        "20261203_100000_front_door",
+        "20261201_070000_front_door",
+    ):
+        (tmp_media_dir / "front_door" / eid).mkdir(parents=True, exist_ok=True)
+
+    low = MagicMock(total=500 * 1024**3, used=495 * 1024**3, free=5 * 1024**3)
+    recovered = MagicMock(total=500 * 1024**3, used=475 * 1024**3, free=25 * 1024**3)
+
+    # Call 1 (initial check) -> low; Call 2 (before 1st delete) -> low; Call 3 (before 2nd delete) -> recovered; Call 4 (log) -> recovered
+    with patch("custom_components.reolink_ha_sekurity.storage.is_nas_mounted", return_value=True), \
+         patch("custom_components.reolink_ha_sekurity.storage.shutil.disk_usage", side_effect=[low, low, recovered, recovered]):
+        cleaned = cleanup_old_recordings(str(tmp_media_dir), db, 20)
+
+    assert cleaned == 1
+    assert (tmp_media_dir / "front_door" / "20261201_080000_front_door").exists()
+    assert not (tmp_media_dir / "front_door" / "20261202_090000_front_door").exists()
+    assert (tmp_media_dir / "front_door" / "20261203_100000_front_door").exists()
+    assert (tmp_media_dir / "front_door" / "20261201_070000_front_door").exists()
+
+    # SQLite row preserved and marked media_missing=True
+    deleted_row = db.get_event("20261202_090000_front_door")
+    assert deleted_row is not None
+    assert deleted_row["media_missing"] is True
+    db.close()

@@ -147,3 +147,72 @@ def ensure_event_dir(media_path: str, camera_name: str, event_id: str) -> Path:
     event_dir = get_event_dir(media_path, camera_name, event_id)
     _ensure_dir(event_dir)
     return event_dir
+
+
+def cleanup_old_recordings(
+    media_path: str, event_db, min_free_gb: float, max_deletes: int = 100
+) -> int:
+    """Delete oldest unpinned NAS recording folders until free space >= min_free_gb.
+
+    Preserves SQLite index rows by marking deleted events as media_missing=True.
+    Returns the number of event directories deleted (or marked missing).
+    """
+    if min_free_gb <= 0 or event_db is None:
+        return 0
+
+    mount_name = media_path.split("/")[0]
+    mount_point = Path("/media") / mount_name
+    if not is_nas_mounted(mount_point):
+        return 0
+
+    base_path = get_media_base_path(media_path)
+    if not base_path.exists():
+        return 0
+
+    target_free_bytes = int(min_free_gb * (1024 ** 3))
+    try:
+        if shutil.disk_usage(base_path).free >= target_free_bytes:
+            return 0
+    except OSError:
+        return 0
+
+    base_resolved = base_path.resolve()
+    candidates = event_db.get_oldest_unpinned_events(limit=max_deletes)
+    cleaned = 0
+
+    for ev in candidates:
+        try:
+            if shutil.disk_usage(base_path).free >= target_free_bytes:
+                break
+        except OSError:
+            break
+
+        camera_name = ev.get("camera", "")
+        event_id = ev.get("event_id", "")
+        if not camera_name or not event_id:
+            continue
+
+        event_dir = get_event_dir(media_path, camera_name, event_id)
+        try:
+            if not event_dir.resolve().is_relative_to(base_resolved):
+                continue
+        except OSError:
+            continue
+
+        if event_dir.exists():
+            shutil.rmtree(event_dir, ignore_errors=True)
+        event_db.mark_media_missing(event_id, True)
+        cleaned += 1
+
+    if cleaned > 0:
+        try:
+            free_gb_now = round(shutil.disk_usage(base_path).free / (1024 ** 3), 2)
+        except OSError:
+            free_gb_now = 0.0
+        _LOGGER.warning(
+            "[SEKURITY] NAS auto-cleanup removed %d oldest unpinned event(s); free space now %.2f GB",
+            cleaned,
+            free_gb_now,
+        )
+
+    return cleaned
