@@ -155,8 +155,8 @@ def cleanup_old_recordings(
     """Delete oldest unpinned NAS recording folders until free space >= min_free_gb.
 
     Preserves SQLite index rows by marking deleted events as media_missing=True.
-    Raises MediaPathUnavailable if the NAS mount/path cannot be accessed or inspected.
-    Returns the number of event directories deleted (or already absent and marked missing).
+    Raises MediaPathUnavailable if the NAS mount/path cannot be inspected or has no
+    eligible events to free space, and lets OSError from rmtree propagate.
     """
     if min_free_gb <= 0 or event_db is None:
         return 0
@@ -164,62 +164,35 @@ def cleanup_old_recordings(
     mount_name = media_path.split("/")[0]
     mount_point = Path("/media") / mount_name
     if not is_nas_mounted(mount_point):
-        _LOGGER.warning(
-            "[SEKURITY] NAS auto-cleanup skipped: '%s' is not mounted", mount_point
-        )
-        raise MediaPathUnavailable(
-            f"NAS auto-cleanup skipped: '{mount_point}' is not mounted"
-        )
+        raise MediaPathUnavailable(f"'{mount_point}' is not mounted")
 
     base_path = get_media_base_path(media_path)
     if not base_path.exists():
-        _LOGGER.warning(
-            "[SEKURITY] NAS auto-cleanup skipped: path '%s' does not exist", base_path
-        )
-        raise MediaPathUnavailable(
-            f"NAS auto-cleanup skipped: path '{base_path}' does not exist"
-        )
+        raise MediaPathUnavailable(f"path '{base_path}' does not exist")
 
     target_free_bytes = int(min_free_gb * (1024 ** 3))
     try:
         current_free = shutil.disk_usage(base_path).free
     except OSError as exc:
-        _LOGGER.error(
-            "[SEKURITY] NAS auto-cleanup failed checking disk usage on '%s': %s",
-            base_path,
-            exc,
-        )
         raise MediaPathUnavailable(
-            f"Failed checking disk usage on '{base_path}': {exc}"
+            f"failed checking disk usage on '{base_path}': {exc}"
         ) from exc
 
     if current_free >= target_free_bytes:
         return 0
 
-    base_resolved = base_path.resolve()
     candidates = event_db.get_oldest_unpinned_events(limit=max_deletes)
     if not candidates:
-        _LOGGER.warning(
-            "[SEKURITY] NAS free space is %.2f GB (< %.1f GB target), "
-            "but no unpinned events are eligible for cleanup",
-            current_free / (1024 ** 3),
-            min_free_gb,
+        raise MediaPathUnavailable(
+            f"free space is {current_free / (1024 ** 3):.2f} GB (< {min_free_gb:.1f} GB target), "
+            "but no unpinned events are eligible for cleanup"
         )
-        return 0
 
+    base_resolved = base_path.resolve()
     cleaned = 0
-    failed = 0
 
     for ev in candidates:
-        try:
-            if shutil.disk_usage(base_path).free >= target_free_bytes:
-                break
-        except OSError as exc:
-            _LOGGER.error(
-                "[SEKURITY] NAS auto-cleanup aborted: failed checking disk usage on '%s': %s",
-                base_path,
-                exc,
-            )
+        if shutil.disk_usage(base_path).free >= target_free_bytes:
             break
 
         camera_name = ev.get("camera", "")
@@ -228,48 +201,13 @@ def cleanup_old_recordings(
             continue
 
         event_dir = get_event_dir(media_path, camera_name, event_id)
-        try:
-            if not event_dir.resolve().is_relative_to(base_resolved):
-                _LOGGER.warning(
-                    "[SEKURITY] NAS auto-cleanup skipping out-of-bounds path '%s'",
-                    event_dir,
-                )
-                continue
-        except OSError as exc:
-            _LOGGER.warning(
-                "[SEKURITY] NAS auto-cleanup failed resolving path '%s': %s",
-                event_dir,
-                exc,
-            )
-            failed += 1
+        if not event_dir.resolve().is_relative_to(base_resolved):
             continue
 
         if event_dir.exists():
-            try:
-                shutil.rmtree(event_dir)
-            except OSError as exc:
-                _LOGGER.error(
-                    "[SEKURITY] NAS auto-cleanup failed to delete '%s': %s",
-                    event_dir,
-                    exc,
-                )
-                failed += 1
-                continue
+            shutil.rmtree(event_dir)
 
         event_db.mark_media_missing(event_id, True)
         cleaned += 1
-
-    if cleaned > 0 or failed > 0:
-        try:
-            free_gb_now = round(shutil.disk_usage(base_path).free / (1024 ** 3), 2)
-        except OSError:
-            free_gb_now = 0.0
-        _LOGGER.warning(
-            "[SEKURITY] NAS auto-cleanup removed %d oldest unpinned event(s) "
-            "(failed=%d); free space now %.2f GB",
-            cleaned,
-            failed,
-            free_gb_now,
-        )
 
     return cleaned

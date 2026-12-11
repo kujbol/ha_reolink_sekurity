@@ -213,9 +213,14 @@ class ReolinkHaSekurityCoordinator:
             if target_path.exists():
                 if mounted:
                     try:
-                        cleanup_old_recordings(
+                        cleaned = cleanup_old_recordings(
                             self.media_path, self.event_db, self.retention_min_free_gb
                         )
+                        if cleaned > 0:
+                            _LOGGER.warning(
+                                "[SEKURITY] NAS auto-cleanup removed %d oldest unpinned event(s)",
+                                cleaned,
+                            )
                     except Exception as exc:
                         _LOGGER.error("[SEKURITY] NAS auto-cleanup failed: %s", exc)
                 usage = shutil.disk_usage(target_path)
